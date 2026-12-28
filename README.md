@@ -59,6 +59,17 @@ python -m pytest -q -rs torch_extension/tests
 
 无 NPU 时可运行 [CPU 图结构测试](torch_extension/README.md#测试范围)。这些测试不执行 Ascend C 核函数。首版尚未在 910B 上验证实际构建、数值和图重放。
 
+## A2 精度与性能测试
+
+安装算子包和 PyTorch 扩展后，在已加载 CANN 环境的终端执行。下例在逻辑设备 0 上运行。
+
+```bash
+python3 -m tools.accuracy --suite smoke --device 0 --fail-fast
+bash tools/run_a2.sh 0
+```
+
+[A2 测试说明](tools/README.md) 包含单算子筛选、精度阈值、批量和秩设置及计时方法。批量脚本分别验证 eager 和 ACL Graph，结果保存在 `output/` 下的 JSON、CSV 和日志中。
+
 ## 来源与许可
 
 基于 vLLM-Ascend 在 `9c74767455c197a03ce91955e624c8ed7702e7a0` 至 `5dd159d7d2acf70c0bfcec1a2055ac52c60a13bf` 期间涉及的 LoRA 内核改编。将原投影内核拆分为两个独立算子，增加了 ACLNN 接口、图注册与独立构建入口。原有版权声明保留在相应源文件中。详见 [Apache License 2.0](LICENSE)。

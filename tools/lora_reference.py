@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Independent CPU references for the six LoRA ACLNN operators."""
+
+import torch
+
+
+def _project(x, weight, indices, out, *, scale=1.0, add=False):
+    """Write valid rows in FP32, casting once after scaling or adding the base."""
+    # Flatten optional singleton/expert axes. Process one adapter at a time to
+    # avoid building a [tokens, output_width, input_width] weight tensor.
+    weight = weight.reshape(-1, *weight.shape[-2:])
+    for slot in indices.unique().tolist():
+        if not 0 <= slot < weight.size(0):
+            continue
+        matrix = weight[slot].float().T
+        rows = (indices == slot).nonzero(as_tuple=True)[0]
+        for group in rows.split(256):
+            values = x[group].float() @ matrix
+            if scale != 1.0:
+                values.mul_(scale)
+            if add:
+                values.add_(out[group].float())
+            out[group] = values.to(out.dtype)
+
+
+def _bgmv_shrink(x, weight, indices, y, scale):
+    result = y.clone()
+    _project(x, weight, indices, result, scale=scale)
+    return {"y": result}
+
+
+def _bgmv_expand(x, weight, indices, y, slice_offset, slice_size):
+    result = y.clone()
+    _project(x, weight, indices, result.narrow(1, slice_offset, slice_size), add=True)
+    return {"y": result}
+
+
+def _lora_shrink_fused(x, wa0, wa1, wa2, wa3, indices, num_slices, scale):
+    z1 = x.new_zeros((num_slices, x.size(0), wa0.size(-2)), dtype=torch.float32)
+    for i, weight in enumerate((wa0, wa1, wa2, wa3)[:num_slices]):
+        _project(x, weight, indices, z1[i], scale=scale)
+    return {"z1": z1}
+
+
+def _lora_expand_fused(z1, wb0, wb1, wb2, wb3, indices, y, add_inputs):
+    result = y.clone()
+    offset = 0
+    for i, weight in enumerate((wb0, wb1, wb2, wb3)[: z1.size(0)]):
+        target = result.narrow(1, offset, weight.size(-2))
+        if not add_inputs:
+            target.zero_()  # Overwrite mode also clears inactive rows in this slice.
+        _project(z1[i], weight, indices, target, add=add_inputs)
+        offset += target.size(1)
+    return {"y": result}
+
+
+def _add_lora_swiglu_quant(gate_up, delta=None, swiglu_limit=0.0):
+    merged = gate_up.float()
+    if delta is not None:
+        merged = merged + delta.float()
+    gate, up = merged.chunk(2, dim=1)
+    if swiglu_limit > 0:
+        gate = gate.clamp(max=swiglu_limit)
+        up = up.clamp(-swiglu_limit, swiglu_limit)
+    act = up * (gate * gate.sigmoid())
+    peak = act.abs().amax(dim=1)
+    scale = peak * (1.0 / 127)
+    # The device uses FP32 activations for quantization and rounds through
+    # FP16 even on BF16 input. Zero-scale rows have no defined INT8 payload.
+    gain = torch.full_like(peak, 127.0) / peak.masked_fill(peak == 0, 1.0)
+    payload = (act * gain[:, None]).half().float().round().to(torch.int8)
+    return {"act": act.to(gate_up.dtype), "y": payload, "scale": scale}
+
+
+def _combined_lora_idx_finalize(
+    dest, topk_ids, lora_indices, adapter_enabled, inv, first_expert_idx, num_experts, top_k
+):
+    out = torch.full_like(dest, -1, dtype=torch.long)
+    if not dest.numel() or not lora_indices.numel() or not adapter_enabled.numel():
+        return {"out": out}
+    # Clamp only for safe gathers. Explicit masks reject padding and invalid IDs.
+    pair = inv.clamp(0, dest.numel() - 1)
+    token = pair // top_k
+    slot = lora_indices[token.clamp_max(lora_indices.numel() - 1)]
+    expert = topk_ids[pair].long() - first_expert_idx
+    valid = (
+        (pair == inv)
+        & (dest[pair] >= 0)
+        & (token < lora_indices.numel())
+        & (slot >= 0)
+        & (slot < adapter_enabled.numel())
+        & (adapter_enabled[slot.clamp(0, adapter_enabled.numel() - 1)] != 0)
+        & (expert >= 0)
+        & (expert < num_experts)
+    )
+    out[valid] = slot[valid] * num_experts + expert[valid]
+    return {"out": out}
+
+
+_REFERENCES = {
+    "bgmv_shrink": _bgmv_shrink,
+    "bgmv_expand": _bgmv_expand,
+    "lora_shrink_fused": _lora_shrink_fused,
+    "lora_expand_fused": _lora_expand_fused,
+    "add_lora_swiglu_quant": _add_lora_swiglu_quant,
+    "combined_lora_idx_finalize": _combined_lora_idx_finalize,
+}
+
+
+@torch.inference_mode()
+def reference(op: str, args: tuple) -> dict[str, torch.Tensor]:
+    """Evaluate the native schema's positional arguments without changing them."""
+    if any(isinstance(arg, torch.Tensor) and arg.device.type != "cpu" for arg in args):
+        raise ValueError("Reference inputs must be CPU tensors")
+    return _REFERENCES[op](*args)

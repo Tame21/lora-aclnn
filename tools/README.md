@@ -1,0 +1,81 @@
+# 在 Ascend 910B（A2）上测精度与性能
+
+脚本调用已安装的 `torch.ops.lora_aclnn` 模块，每次测一个 ACLNN 算子。使用单张 NPU，无需模型权重或 vLLM。需要 Python 3.10 及以上版本、匹配 CANN 的 PyTorch、torch-npu 及本仓库的 [原生扩展](../torch_extension/README.md)。
+
+## 第一次运行
+
+在 Linux 仓库根目录完成[算子包构建和安装](../README.md#构建和安装)，再执行下列命令。如果运行环境已安装本次构建的扩展，可跳过 `pip install`。
+
+```bash
+source /usr/local/Ascend/cann/set_env.sh
+export LORA_VENDOR="$PWD/install/vendors/lora_aclnn"
+source "$LORA_VENDOR/bin/set_env.bash"
+python3 -m pip install --no-build-isolation ./torch_extension
+python3 -m tools.accuracy --device 0 --suite smoke --fail-fast
+```
+
+`--device` 使用进程可见的逻辑设备号。请勿把未编译的 `torch_extension/` 放入 `PYTHONPATH`，否则可能遮盖已安装的扩展。复测性能时请保持测试卡空闲，关闭同步调试和性能分析器，并保持相同的软件版本、设备及参数。
+
+## 一次运行两组测试
+
+```bash
+bash tools/run_a2.sh 0
+```
+
+[批量脚本](run_a2.sh) 读取 `LORA_VENDOR`，默认值为 `$PWD/install/vendors/lora_aclnn`。它会加载算子包环境，核对头文件和动态库，运行全量精度及 FP16、BF16 两组性能测试。每次运行创建独立目录 `output/a2-时间-随机后缀/`。
+
+| 文件 | 内容 |
+| --- | --- |
+| `accuracy.json` | 设备和软件版本、种子、输入参数、每个输出的误差、失败位置及实际值 |
+| `benchmark.json` | 数值预检、各轮耗时、延迟统计和吞吐量 |
+| `benchmark.csv` | 每个算子、形状、精度和运行模式一行，便于对比 |
+| `accuracy.log`、`benchmark.log` | 运行进度与错误信息 |
+
+每个用例结束后更新报告。检查 `results` 数量是否与 `planned` 一致，并检查各项 `passed`。精度出现失败时，批量脚本仍尝试性能测试，性能用例只对通过独立精度预检的参数计时。任一阶段失败时脚本退出码非零。
+
+## 单独运行精度测试
+
+```bash
+python3 -m tools.accuracy --suite full --mode both --device 0
+python3 -m tools.accuracy --suite full --op bgmv_expand --dtype bf16 --list
+python3 -m tools.accuracy --case bgmv_expand-bf16-t17-r8-w4097-offset3 --mode graph --seed 2026
+```
+
+默认 `smoke` 在 eager 模式下执行 18 组输入。`full` 有 90 组，`--mode both` 将每组分别在 eager 和 ACL Graph 下运行，共 180 项。`graph` 用与验证阶段不同的槽位、掩码或激活进行捕获，随后原地更新输入并校验重放输出。TorchAir GE 编译另外由 [test_npu.py](../torch_extension/tests/test_npu.py) 覆盖。
+
+| 算子 | 重点用例 |
+| --- | --- |
+| `bgmv_shrink` | 小秩及非二次幂秩、11776 和 11777 宽度、负缩放、未激活行 |
+| `bgmv_expand` | 秩 1 到 64 的二次幂、非零偏移、4097 列尾块、切片外哨兵 |
+| `lora_shrink_fused` | 1 至 4 个切片、连续相同槽位、4096、4112 和 7168 输入宽度 |
+| `lora_expand_fused` | 不同切片宽度、覆盖与累加、停用行及额外尾列 |
+| `add_lora_swiglu_quant` | 有无增量、限幅、全零行、宽度 64 至 4096 |
+| `combined_lora_idx_finalize` | INT32/INT64 四种组合、254/256/258 个路由对、非本地专家、无效槽位及短索引 |
+
+[CPU 参考实现](lora_reference.py) 使用相同的已舍入输入，按槽位做 FP32 矩阵乘法，再转换为对应输出类型。浮点逐元素要求 `abs(actual - ref) ≤ atol + rtol × abs(ref)`。非有限值、输出形状或类型不符均判失败。
+
+| 输出 | atol | rtol |
+| --- | ---: | ---: |
+| FP32 收缩 | 1e-4 | 1e-4 |
+| FP16 | 2e-3 | 2e-3 |
+| BF16 | 1e-2 | 1e-2 |
+| 量化 scale | 1e-7 | 1e-3 |
+
+索引、停用行、切片外区域严格比较。量化以 FP32 激活计算缩放因子，按内核的 FP16 中间舍入方式得到 INT8 参考值。非零行的 INT8 绝对误差至多为 1，且不相等的元素占比不超过 2%。全零行的激活及 scale 必须精确为零，此时任意 INT8 值反量化都为零，因此跳过该行的 INT8 载荷比较。
+
+## 单独运行性能测试
+
+```bash
+python3 -m tools.benchmark --device 0 --dtype both --mode both
+python3 -m tools.benchmark --op lora_shrink_fused lora_expand_fused \
+    --tokens 1 8 32 128 --rank 32 --hidden 7168 --slices 2 --slots 4 \
+    --dtype bf16 --warmup 20 --iters 200 --repeats 20 --output output/fused.json
+```
+
+- 默认 BF16，批量 `1 16 128`、秩 16、投影每个切片宽度 4096、融合切片数 2、4 个槽位。`--quant-width` 默认 2048，`--top-k` 默认 8。性能输入使用有效槽位轮转，展开采用累加模式。整数索引只测 INT32 目标与 INT64 专家组合一次，不随浮点类型重复。
+- 默认预热 10 次，再做 10 轮，每轮 100 次。用 [NPU Event](https://github.com/Ascend/pytorch/blob/v2.10.0/torch_npu/npu/streams.py) 测同一流上算子调用或 [ACL Graph 重放](https://github.com/Ascend/pytorch/blob/v2.10.0/torch_npu/npu/graphs.py) 的间隔，单位为微秒。数据准备、CPU 对照、主机到设备拷贝、图捕获、预热均在计时区间外。
+- 对原地累加的两种展开操作，每次运行前在同一流上恢复输出，用逐次事件排除恢复操作。其他算子用一对事件包住一轮。短算子的事件开销及主机下发间隙可能影响结果，若需核函数级耗时可另用分析工具复核。
+- 每轮取每次调用的平均时间，`median_us` 和 `p95_us` 分别是各轮均值的中位数和第 95 百分位。CSV 的 `eager_over_graph` 为同组参数的两个中位延迟之比，大于 1 表示图重放更快。
+- 吞吐按中位延迟换算。投影及量化以输入行数计 `tokens/s`，组合索引以 `tokens × top_k` 计 `pairs/s`。索引逆排列已提前准备，排序耗时不在内。这里测量的是单算子，不能据此推算模型生成速度。
+
+两个脚本均支持 `--list`、`--op`、`--dtype`、`--mode`、`--seed`、`--fail-fast` 和 `--output`，详细选项见 `--help`。指定 `--output` 时请使用新的 JSON 文件名，性能脚本会同时写入同名 CSV。无 NPU 时可用 `python3 -m pytest -q tools/tests` 验证 CPU 参考、比较器、模拟事件和报告逻辑。
