@@ -20,10 +20,11 @@ if(NOT COMMAND npu_op_code_gen)
     message(FATAL_ERROR "ASC at ${ASC_DIR} does not provide npu_op_code_gen. Source the CANN 9.2 toolkit set_env.sh.")
 endif()
 
+set(LORA_PACKAGE_DIR "${CMAKE_BINARY_DIR}" CACHE PATH "Output directory for the LoRA .run package")
 npu_op_package(${vendor_name} TYPE RUN CONFIG
     ENABLE_SOURCE_PACKAGE True
     ENABLE_BINARY_PACKAGE True
-    INSTALL_PATH "${CMAKE_BINARY_DIR}/"
+    INSTALL_PATH "${LORA_PACKAGE_DIR}/"
 )
 
 set(ops_dir "${CMAKE_CURRENT_SOURCE_DIR}/ops")

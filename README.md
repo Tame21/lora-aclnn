@@ -31,7 +31,14 @@ python3 tools/check_package.py "$LORA_VENDOR"
 
 - 出现 `opbuild run failed!` 时，查看 `build/configure.log` 中第一条编译或链接错误。
 - 出现 `opbuild ops result: 1` 时，查看同一日志中的 `opbuild ops info`、`dlopen error` 或生成器报错。脚本会追加 `ldd -r` 的依赖检查结果。需要更详细的日志时运行 `ASCEND_GLOBAL_LOG_LEVEL=1 bash build.sh`。
-- 如果出现 `GLIBCXX_*` 或 `CXXABI_*` 版本缺失，核对日志中的 Host 编译器和 `libstdc++.so.6` 路径。使用 Conda 编译器的环境可在加载了 CANN 的终端用支持 C++17 的系统编译器重试，例如 `bash build.sh -DCMAKE_C_COMPILER=/usr/bin/gcc -DCMAKE_CXX_COMPILER=/usr/bin/g++`。
+
+如果日志显示 Conda 编译器生成的库需要系统 `libstdc++.so.6` 缺少的版本（例如 `GLIBCXX_3.4.32`），可保留当前 Python 和 CANN 环境，在仓库根目录执行以下命令。
+
+```bash
+bash build.sh --system-gcc
+```
+
+该模式要求 `/usr/bin/gcc` 和支持 C++17 的 `/usr/bin/g++`。脚本在构建进程内清除继承的编译和链接选项，用系统编译器生成接口和最终的 Host 库。`build/system-gcc/` 单独保存 CMake 缓存和中间文件，原来的构建目录无需清理。日志仍为 `build/configure.log`，安装包仍在 `build/` 下。后续重编时请继续使用 `--system-gcc`。
 
 ## ACLNN 接口
 
