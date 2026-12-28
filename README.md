@@ -1,0 +1,64 @@
+# LoRA ACLNN for Ascend 910B
+
+面向昇腾 910B 的六个 Ascend C 自定义算子，支持 LoRA 投影、MoE 路由索引及 SwiGLU 逐行量化。使用 CANN 原生工具链生成独立的 `.run` 算子包。构建算子包和运行 [C++ 样例](examples/README.md) 无需安装 vLLM 或 PyTorch。
+
+[可选 PyTorch 扩展](torch_extension/README.md) 提供 `torch.ops.lora_aclnn`、Fake Tensor 实现、ACL Graph 测试和 TorchAir GE 转换器。
+
+## 构建和安装
+
+目标环境为 Linux、昇腾 910B、CANN 9.2 开发工具链、CMake 3.19 或以上版本及支持 C++17 的编译器。先按实际安装位置加载 CANN 环境。以下命令在仓库根目录执行。
+
+```bash
+source /usr/local/Ascend/cann/set_env.sh
+bash build.sh
+```
+
+构建脚本在 `build/` 下生成并打印安装包路径。下面将算子安装到项目内的 `install/`，如有多个历史包，请指定本次生成的文件。
+
+```bash
+mkdir -p "$PWD/install"
+bash build/custom_opp_*.run --install-path="$PWD/install"
+export LORA_VENDOR="$PWD/install/vendors/lora_aclnn"
+source "$LORA_VENDOR/bin/set_env.bash"
+python3 tools/check_package.py "$LORA_VENDOR"
+```
+
+每个新终端都需重新加载 CANN 和算子包的环境脚本。请避免在同一进程内加载包含相同算子名的其他包。检查脚本使用 `nm` 核对 6 个头文件、12 个导出符号以及图原型和实现库。要验证实际计算，请运行 [BgmvShrink 单算子示例](examples/README.md)。
+
+## ACLNN 接口
+
+每个算子先调用 `aclnn<名称>GetWorkspaceSize` 获取工作区大小和执行器，再调用 `aclnn<名称>` 在指定流上下发任务。下表按顺序列出第一阶段参数，省略末尾的 `workspaceSize` 和 `executor`。`yRef` 表示原地更新。具体签名以安装目录 `op_api/include` 下的生成头文件为准。
+
+| 接口 | 参数 | 用途 |
+| --- | --- | --- |
+| [aclnnBgmvShrink](ops/bgmv_shrink) | `x, weight, indices, yRef, scale` | 按槽位收缩，写入 FP32 秩向量 |
+| [aclnnBgmvExpand](ops/bgmv_expand) | `x, weight, indices, yRef, sliceOffset, sliceSize` | 展开并累加到目标列 |
+| [aclnnLoraShrinkFused](ops/lora_shrink_fused) | `x, wa0, wa1, wa2, wa3, indices, numSlices, scale, z1` | 多切片融合收缩 |
+| [aclnnLoraExpandFused](ops/lora_expand_fused) | `z1, wb0, wb1, wb2, wb3, indices, yRef, addInputs` | 多切片融合展开、覆盖或累加 |
+| [aclnnAddLoraSwigluQuant](ops/add_lora_swiglu_quant) | `gateUp, deltaOptional, swigluLimit, act, y, scale` | 融合增量、激活和 INT8 量化 |
+| [aclnnCombinedLoraIdxFinalize](ops/combined_lora_idx_finalize) | `dest, topkIds, loraIndices, adapterEnabled, inv, firstExpertIdx, numExperts, topK, out` | 根据逆排列生成本地专家与适配器组合索引 |
+
+### 张量约定
+
+- 激活和权重使用 FP16 或 BF16，投影中间值使用 FP32。`T` 为行数，`L` 为槽位数，`R` 为秩。投影索引为长度 `T` 的 INT64 向量。负索引或超出槽位范围的索引表示停用。
+- **BGMV** 权重形状为 `[L,N,K]` 或 `[L,1,N,K]`。收缩要求 `1 ≤ R ≤ 64` 且 `R < K`。展开支持秩 1、2、4、8、16、32、64，目标切片宽度至少为 `R`。停用行保留原值。
+- **融合投影** 支持 1 到 4 个切片，秩为 8、16、32、64。输入宽度、目标宽度和各切片宽度取 16 的倍数。未使用的权重参数可复用第一个权重。两阶段通过 `z1[S,T,R]` 传递 FP32 结果，`S` 为切片数。展开从第 0 列开始。`addInputs=false` 时覆盖投影区域并清零其中的停用行。
+- **SwiGLU 量化** 输入为 `[T,2W]`，`W` 是 64 的倍数且不超过 4096。可选增量与输入同形同类型。输出为原精度激活 `[T,W]`、INT8 量化值 `[T,W]` 及 FP32 缩放因子 `[T]`。
+- **MoE 组合索引** 所有输入均为一维。`dest` 和 `topkIds` 各支持 INT32 或 INT64，`adapterEnabled` 为 INT32，其他张量为 INT64。调用方将负目标位置排到末尾，按目标位置排序得到 `inv`。有效行输出 `slot * numExperts + localExpert`，无效行输出 `-1`。
+
+## 图执行与验证
+
+[构建配置](CMakeLists.txt) 同时编译 ACLNN、图原型和 Tiling 库。每个算子目录包含 `op_host` 下的原型、形状和类型推导、分块逻辑，以及 `op_kernel` 下的核函数和 Tiling 结构体。参见 [CANN 算子开发指南](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920/programug/Ascendcopdevg/asc-devkit/docs/zh/guide/programming_guide/advanced_programming/aclnn_operator_development/overview.md)。
+
+在已配置匹配版本的 PyTorch 和 torch-npu 的 910B 主机上，可运行以下命令。TorchAir GE 模式需在首次编译前[注册转换器](torch_extension/README.md#入图)。
+
+```bash
+python -m pip install --no-build-isolation ./torch_extension
+python -m pytest -q -rs torch_extension/tests
+```
+
+无 NPU 时可运行 [CPU 图结构测试](torch_extension/README.md#测试范围)。这些测试不执行 Ascend C 核函数。首版尚未在 910B 上验证实际构建、数值和图重放。
+
+## 来源与许可
+
+基于 vLLM-Ascend 在 `9c74767455c197a03ce91955e624c8ed7702e7a0` 至 `5dd159d7d2acf70c0bfcec1a2055ac52c60a13bf` 期间涉及的 LoRA 内核改编。将原投影内核拆分为两个独立算子，增加了 ACLNN 接口、图注册与独立构建入口。原有版权声明保留在相应源文件中。详见 [Apache License 2.0](LICENSE)。
