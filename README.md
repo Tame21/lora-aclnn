@@ -25,6 +25,14 @@ python3 tools/check_package.py "$LORA_VENDOR"
 
 每个新终端都需重新加载 CANN 和算子包的环境脚本。请避免在同一进程内加载包含相同算子名的其他包。检查脚本使用 `nm` 核对 6 个头文件、12 个导出符号以及图原型和实现库。要验证实际计算，请运行 [BgmvShrink 单算子示例](examples/README.md)。
 
+### 排查 OpBuild 配置失败
+
+`npu_op_code_gen` 在配置时先将 6 个 `*_def.cpp` 编译成 `build/autogen/libascend_all_ops.so`，再由 CANN 的 `op_build` 加载该库并生成接口。形状推导和 Tiling 源码随图原型库和 Tiling 库编译。
+
+- 出现 `opbuild run failed!` 时，查看 `build/configure.log` 中第一条编译或链接错误。
+- 出现 `opbuild ops result: 1` 时，查看同一日志中的 `opbuild ops info`、`dlopen error` 或生成器报错。脚本会追加 `ldd -r` 的依赖检查结果。需要更详细的日志时运行 `ASCEND_GLOBAL_LOG_LEVEL=1 bash build.sh`。
+- 如果出现 `GLIBCXX_*` 或 `CXXABI_*` 版本缺失，核对日志中的 Host 编译器和 `libstdc++.so.6` 路径。使用 Conda 编译器的环境可在加载了 CANN 的终端用支持 C++17 的系统编译器重试，例如 `bash build.sh -DCMAKE_C_COMPILER=/usr/bin/gcc -DCMAKE_CXX_COMPILER=/usr/bin/g++`。
+
 ## ACLNN 接口
 
 每个算子先调用 `aclnn<名称>GetWorkspaceSize` 获取工作区大小和执行器，再调用 `aclnn<名称>` 在指定流上下发任务。下表按顺序列出第一阶段参数，省略末尾的 `workspaceSize` 和 `executor`。`yRef` 表示原地更新。具体签名以安装目录 `op_api/include` 下的生成头文件为准。

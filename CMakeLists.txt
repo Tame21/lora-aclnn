@@ -11,9 +11,14 @@ if(NOT ASCEND_COMPUTE_UNIT STREQUAL "ascend910b")
 endif()
 set(vendor_name lora_aclnn)
 set(ASCEND_CANN_PACKAGE_PATH "$ENV{ASCEND_HOME_PATH}" CACHE PATH "CANN toolkit root")
-find_package(ASC REQUIRED HINTS
+find_package(ASC REQUIRED CONFIG HINTS
     "${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake"
 )
+message(STATUS "CANN toolkit: ${ASCEND_CANN_PACKAGE_PATH}")
+message(STATUS "Host C++ compiler: ${CMAKE_CXX_COMPILER}")
+if(NOT COMMAND npu_op_code_gen)
+    message(FATAL_ERROR "ASC at ${ASC_DIR} does not provide npu_op_code_gen. Source the CANN 9.2 toolkit set_env.sh.")
+endif()
 
 npu_op_package(${vendor_name} TYPE RUN CONFIG
     ENABLE_SOURCE_PACKAGE True
@@ -35,18 +40,30 @@ lora_op(combined_lora_idx_finalize CombinedLoraIdxFinalize)
 
 foreach(op IN LISTS op_names)
     set(host "${ops_dir}/${op}/op_host")
+    list(APPEND op_definitions "${host}/${op}_def.cpp")
     list(APPEND host_sources
-        "${host}/${op}_def.cpp"
         "${host}/${op}_infershape.cpp"
         "${host}/${op}_tiling.cpp"
     )
 endforeach()
+list(APPEND host_sources ${op_definitions})
 
-# OpBuild runs at configure time. Regenerate when a host definition changes.
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${host_sources})
-npu_op_code_gen(SRC ${host_sources} PACKAGE ${vendor_name} OUT_DIR "${ASCEND_AUTOGEN_PATH}")
+# OpBuild loads this temporary library with RTLD_NOW. Keep runtime registrations
+# and their dependencies in the GRAPH and TILING targets below.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${op_definitions})
+set(codegen_jobs 4)
+if("$ENV{CMAKE_BUILD_PARALLEL_LEVEL}" MATCHES "^[1-9][0-9]*$")
+    set(codegen_jobs "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}")
+endif()
+npu_op_code_gen(SRC ${op_definitions}
+    PACKAGE ${vendor_name}
+    OUT_DIR "${ASCEND_AUTOGEN_PATH}"
+    COMPILE_OPTIONS -std=c++17
+    JOBS ${codegen_jobs}
+)
 file(GLOB aclnn_sources "${ASCEND_AUTOGEN_PATH}/aclnn_*.cpp")
 file(GLOB proto_sources "${ASCEND_AUTOGEN_PATH}/op_proto.cc"
+                        "${ASCEND_AUTOGEN_PATH}/group_proto/*.cc"
                         "${ASCEND_AUTOGEN_PATH}/group_op_proto/*.cc")
 file(GLOB fallback_sources "${ASCEND_AUTOGEN_PATH}/fallback_*.cpp")
 if(NOT aclnn_sources OR NOT proto_sources)
