@@ -111,6 +111,28 @@ def test_lora_aclnn_graph_replay(use_fused):
     _check_routing_updates(inputs, replay)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_shrink_fused_active_row_before_inactive(dtype):
+    # Multiple rows per AIV. Each active row must survive the following zero store.
+    x = torch.ones((128, 16), device="npu", dtype=dtype)
+    a = x.new_ones((2, 8, 16))
+    a[1].fill_(2)
+    slots = torch.tensor([0, -1, 1, 2] * 32, device="npu", dtype=torch.long)
+    args = (x, a, a, a, a, slots, 1, 1.0)
+    expected = torch.tensor([16.0, 0.0, 32.0, 0.0] * 32).view(1, 128, 1).expand(1, 128, 8)
+    shrink = torch.ops.lora_aclnn.lora_shrink_fused
+    torch.testing.assert_close(shrink(*args).cpu(), expected, atol=0, rtol=0)
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        result = shrink(*args)
+    for shift in (1, 2, 3, 0):
+        slots.copy_(slots.roll(1))
+        graph.replay()
+        torch.testing.assert_close(result.cpu(), expected.roll(shift, dims=1), atol=0, rtol=0)
+
+
 def _npu_backend():
     try:
         compiler = import_module("npugraph_ex")

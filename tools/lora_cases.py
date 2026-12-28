@@ -54,6 +54,8 @@ def accuracy_cases(dtypes, full):
         yield Case(SHRINK, dt, 7, 8, (256,))
         yield Case(EXPAND, dt, 7, 8, (97,), offset=3, tail=5)
         yield Case(FUSED_A, dt, 7, 16, (256, 256), four_d=True)
+        # More rows than AIVs so a core must write active and inactive rows in succession.
+        yield Case(FUSED_A, dt, 128, 8, (16,))
         for add in (True, False):
             yield Case(FUSED_B, dt, 7, 16, (80, 144), tail=16, add=add, four_d=True)
         yield Case(QUANT, dt, 9, widths=(128,))

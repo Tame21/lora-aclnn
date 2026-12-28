@@ -52,6 +52,7 @@ public:
         pipe_->InitBuffer(tmpWA_, Z1_RANK_SUB * TILE_H * sizeof(float));
         pipe_->InitBuffer(z1Prod_, TILE_H * sizeof(float));
         pipe_->InitBuffer(z1Stage_, Z1_TOK_SUB * R_MAX * sizeof(float));
+        pipe_->InitBuffer(zeroRow_, R_MAX * sizeof(float));
     }
 
     __aicore__ inline void Process()
@@ -61,6 +62,7 @@ public:
         if (end > (int64_t)units_) {
             end = units_;
         }
+        bool zeroReady = false;
         uint32_t L = 1;
         for (int64_t u = (int64_t)blockIdx * unitsPerCore_; u < end; u += L) {
             // unit -> (slice, token, rank group)
@@ -73,13 +75,19 @@ public:
             const uint32_t r0 = g * rankBlock_;
             const uint32_t r1 = (r0 + rankBlock_ > R_) ? R_ : (r0 + rankBlock_);
             int64_t slot = indicesGm_.GetValue(t);
-            AscendC::LocalTensor<float> stage = z1Stage_.Get<float>();
             if (slot < 0 || slot >= slots_) {
-                // Produce a defined result even when shrink is invoked on its own.
-                Duplicate(stage, 0.0f, r1 - r0);
-                DataCopy(z1Gm_[((int64_t)s * batch_ + t) * R_ + r0], stage, r1 - r0);
+                // A vector clear of stage could overtake the previous active row's
+                // MTE3 store. Initialize a separate, read-only row once per core.
+                AscendC::LocalTensor<float> zeros = zeroRow_.Get<float>();
+                if (!zeroReady) {
+                    Duplicate(zeros, 0.0f, R_);
+                    Sync<AscendC::HardEvent::V_MTE3>();
+                    zeroReady = true;
+                }
+                DataCopy(z1Gm_[((int64_t)s * batch_ + t) * R_ + r0], zeros, r1 - r0);
                 continue;
             }
+            AscendC::LocalTensor<float> stage = z1Stage_.Get<float>();
             // run of following units sharing this slice, rank group and slot, so
             // one A load serves all of them; L == 1 is the old behaviour
             int64_t tok[Z1_TOK_SUB];
@@ -157,16 +165,32 @@ public:
                 for (uint32_t r = 0; r < (r1 - r0); ++r) {
                     stageJ.SetValue(r, stageJ.GetValue(r) * scale_);
                 }
-                AscendC::PipeBarrier<PIPE_V>();
+            }
+            // SetValue writes on the scalar pipe. Hand the whole run to MTE3
+            // and wait for its reads before reusing stage on this core.
+            Sync<AscendC::HardEvent::S_MTE3>();
+            for (uint32_t j = 0; j < L; ++j) {
+                AscendC::LocalTensor<float> stageJ = stage[(int32_t)(j * R_MAX)];
                 DataCopy(z1Gm_[((int64_t)s * batch_ + tok[j]) * R_ + r0], stageJ, r1 - r0);
+            }
+            if (u + L < end) {
+                Sync<AscendC::HardEvent::MTE3_S>();
             }
         }
     }
 
 private:
+    template <AscendC::HardEvent event>
+    __aicore__ inline void Sync()
+    {
+        const auto id = static_cast<int32_t>(pipe_->FetchEventID(event));
+        AscendC::SetFlag<event>(id);
+        AscendC::WaitFlag<event>(id);
+    }
+
     AscendC::TPipe *pipe_;
     AscendC::TQue<AscendC::QuePosition::VECIN, 1> inQueueX_, inQueueWA_;
-    AscendC::TBuf<AscendC::QuePosition::VECCALC> tmpX_, tmpWA_, z1Stage_, z1Prod_;
+    AscendC::TBuf<AscendC::QuePosition::VECCALC> tmpX_, tmpWA_, z1Stage_, z1Prod_, zeroRow_;
     AscendC::GlobalTensor<T> xGm_;
     AscendC::GlobalTensor<T> wa_[4];
     AscendC::GlobalTensor<int64_t> indicesGm_;

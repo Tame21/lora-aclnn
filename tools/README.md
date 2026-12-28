@@ -37,17 +37,18 @@ bash tools/run_a2.sh 0
 
 ```bash
 python3 -m tools.accuracy --suite full --mode both --device 0
+python3 -m tools.accuracy --suite full --op lora_shrink_fused --mode both --device 0
 python3 -m tools.accuracy --suite full --op bgmv_expand --dtype bf16 --list
 python3 -m tools.accuracy --case bgmv_expand-bf16-t17-r8-w4097-offset3 --mode graph --seed 2026
 ```
 
-默认 `smoke` 在 eager 模式下执行 18 组输入。`full` 有 90 组，`--mode both` 将每组分别在 eager 和 ACL Graph 下运行，共 180 项。`graph` 用与验证阶段不同的槽位、掩码或激活进行捕获，随后原地更新输入并校验重放输出。TorchAir GE 编译另外由 [test_npu.py](../torch_extension/tests/test_npu.py) 覆盖。
+默认 `smoke` 在 eager 模式下执行 20 组输入。`full` 有 92 组，`--mode both` 将每组分别在 eager 和 ACL Graph 下运行，共 184 项。`graph` 用与验证阶段不同的槽位、掩码或激活进行捕获，随后原地更新输入并校验重放输出。TorchAir GE 编译另外由 [test_npu.py](../torch_extension/tests/test_npu.py) 覆盖。
 
 | 算子 | 重点用例 |
 | --- | --- |
 | `bgmv_shrink` | 小秩及非二次幂秩、11776 和 11777 宽度、负缩放、未激活行 |
 | `bgmv_expand` | 秩 1 到 64 的二次幂、非零偏移、4097 列尾块、切片外哨兵 |
-| `lora_shrink_fused` | 1 至 4 个切片、连续相同槽位、4096、4112 和 7168 输入宽度 |
+| `lora_shrink_fused` | 1 至 4 个切片、连续相同槽位、同一核内有效行紧接停用行、4096、4112 和 7168 输入宽度 |
 | `lora_expand_fused` | 不同切片宽度、覆盖与累加、停用行及额外尾列 |
 | `add_lora_swiglu_quant` | 有无增量、限幅、全零行、宽度 64 至 4096 |
 | `combined_lora_idx_finalize` | INT32/INT64 四种组合、254/256/258 个路由对、非本地专家、无效槽位及短索引 |
