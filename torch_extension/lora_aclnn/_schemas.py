@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Graph-visible schemas and fake kernels. Mutating operators only write y."""
+"""Graph-visible schemas and fake kernels for the primitive and composite calls."""
 
 import torch
 
@@ -25,7 +25,36 @@ _lib.define(
     "(Tensor act, Tensor y, Tensor scale)"
 )
 
+# A composite has one dispatcher entry even when it schedules multiple kernels.
+_lib.define(
+    "add_lora(Tensor(a!) y, Tensor x, Tensor[] a, Tensor[] b, Tensor indices, int[] widths, "
+    "int offset, float scale, bool add_inputs, bool use_fused=True) -> ()"
+)
+_lib.define("add_lora_shrink(Tensor x, Tensor[] weights, Tensor indices, float scale) -> Tensor[]")
+_lib.define("add_lora_shrink.out(Tensor(a!)[] outputs, Tensor x, Tensor[] weights, Tensor indices, float scale) -> ()")
+_lib.define(
+    "add_lora_expand(Tensor(a!) y, Tensor[] xs, Tensor[] weights, Tensor indices, int[] widths, "
+    "int offset, bool add_inputs) -> ()"
+)
+_lib.define(
+    "build_combined_lora_idx(Tensor dest, Tensor topk_ids, Tensor lora_indices, Tensor adapter_enabled, "
+    "int first_expert_idx, int num_experts, int top_k) -> Tensor"
+)
 
+
+@torch.library.register_fake("lora_aclnn::add_lora_shrink")
+def _slice_outputs(x, weights, indices, scale):
+    return [x.new_empty((x.shape[0], w.shape[-2]), dtype=torch.float32) for w in weights]
+
+
+@torch.library.register_fake("lora_aclnn::build_combined_lora_idx")
+def _combined_indices(dest, topk_ids, lora_indices, adapter_enabled, first_expert_idx, num_experts, top_k):
+    return dest.new_empty((dest.numel(),), dtype=torch.long)
+
+
+@torch.library.register_fake("lora_aclnn::add_lora")
+@torch.library.register_fake("lora_aclnn::add_lora_shrink.out")
+@torch.library.register_fake("lora_aclnn::add_lora_expand")
 @torch.library.register_fake("lora_aclnn::bgmv_shrink")
 @torch.library.register_fake("lora_aclnn::bgmv_expand_")
 @torch.library.register_fake("lora_aclnn::lora_expand_fused")

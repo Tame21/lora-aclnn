@@ -1,6 +1,6 @@
 # 在 Ascend 910B（A2）上测精度与性能
 
-脚本调用已安装的 `torch.ops.lora_aclnn` 模块，每次测一个 ACLNN 算子。使用单张 NPU，无需模型权重或 vLLM。需要 Python 3.10 及以上版本、匹配 CANN 的 PyTorch、torch-npu 及本仓库的 [原生扩展](../torch_extension/README.md)。
+脚本调用已安装的 `torch.ops.lora_aclnn` 模块。默认测试六个 ACLNN 单算子，使用 `--op` 可单独测试 C++ 组合入口。使用单张 NPU，无需模型权重或 vLLM。需要 Python 3.10 及以上版本、匹配 CANN 的 PyTorch、torch-npu 及本仓库的 [原生扩展](../torch_extension/README.md)。
 
 ## 第一次运行
 
@@ -32,6 +32,21 @@ bash tools/run_a2.sh 0
 | `accuracy.log`、`benchmark.log` | 运行进度与错误信息 |
 
 每个用例结束后更新报告。检查 `results` 数量是否与 `planned` 一致，并检查各项 `passed`。精度出现失败时，批量脚本仍尝试性能测试，性能用例只对通过独立精度预检的参数计时。任一阶段失败时脚本退出码非零。
+
+## 测试 C++ 组合入口
+
+更新代码后请重新安装原生扩展。运行 `bash tools/run_a2.sh 0 --composite` 可在逻辑卡 0 上只测完整投影和路由索引，覆盖 eager 和 ACL Graph，报告保存在 `output/` 下。不传 `--composite` 时仍只跑六个单算子。如需指定参数或单独运行其中一项，使用以下命令。
+
+```bash
+python3 -m tools.accuracy --op add_lora build_combined_lora_idx \
+    --suite full --mode both --device 0 --output output/composite-accuracy.json
+python3 -m tools.benchmark --op add_lora build_combined_lora_idx \
+    --tokens 1 16 128 --rank 16 --hidden 4096 --slices 2 --top-k 8 \
+    --dtype both --mode both --device 0 --output output/composite-benchmark.json
+```
+
+- `add_lora` 每次调用包括收缩和展开。用例名的 `offset0` 对应融合路径，`offset3` 触发逐切片 BGMV。两条路径使用相同输入、权重和输出行宽。精度测试覆盖累加、覆盖、短 INT32 槽位、无效行和切片外列。性能测试采用累加，要求 `--rank` 为 8、16、32 或 64，`--hidden` 是 16 的倍数且大于秩。
+- `build_combined_lora_idx` 包括对二维输入展平、屏蔽无效目标、排序和生成索引。若要对照提前准备好逆排列的单算子，可在同一条 `--op` 列表中加入 `combined_lora_idx_finalize`。
 
 ## 单独运行精度测试
 
@@ -75,8 +90,8 @@ python3 -m tools.benchmark --op lora_shrink_fused lora_expand_fused \
 
 - 默认 BF16，批量 `1 16 128`、秩 16、投影每个切片宽度 4096、融合切片数 2、4 个槽位。`--quant-width` 默认 2048，`--top-k` 默认 8。性能输入使用有效槽位轮转，展开采用累加模式。整数索引只测 INT32 目标与 INT64 专家组合一次，不随浮点类型重复。
 - 默认预热 10 次，再做 10 轮，每轮 100 次。用 [NPU Event](https://github.com/Ascend/pytorch/blob/v2.10.0/torch_npu/npu/streams.py) 测同一流上算子调用或 [ACL Graph 重放](https://github.com/Ascend/pytorch/blob/v2.10.0/torch_npu/npu/graphs.py) 的间隔，单位为微秒。数据准备、CPU 对照、主机到设备拷贝、图捕获、预热均在计时区间外。
-- 对原地累加的两种展开操作，每次运行前在同一流上恢复输出，用逐次事件排除恢复操作。其他算子用一对事件包住一轮。短算子的事件开销及主机下发间隙可能影响结果，若需核函数级耗时可另用分析工具复核。
+- 对原地累加的展开操作和 `add_lora`，每次运行前在同一流上恢复输出，用逐次事件排除恢复操作。其他算子用一对事件包住一轮。短算子的事件开销及主机下发间隙可能影响结果，若需核函数级耗时可另用分析工具复核。
 - 每轮取每次调用的平均时间，`median_us` 和 `p95_us` 分别是各轮均值的中位数和第 95 百分位。CSV 的 `eager_over_graph` 为同组参数的两个中位延迟之比，大于 1 表示图重放更快。
-- 吞吐按中位延迟换算。投影及量化以输入行数计 `tokens/s`，组合索引以 `tokens × top_k` 计 `pairs/s`。索引逆排列已提前准备，排序耗时不在内。这里测量的是单算子，不能据此推算模型生成速度。
+- 吞吐按中位延迟换算。投影及量化以输入行数计 `tokens/s`，两个索引入口均以 `tokens × top_k` 计 `pairs/s`。这些结果只代表所选入口，不能据此推算模型生成速度。
 
 两个脚本均支持 `--list`、`--op`、`--dtype`、`--mode`、`--seed`、`--fail-fast` 和 `--output`，详细选项见 `--help`。指定 `--output` 时请使用新的 JSON 文件名，性能脚本会同时写入同名 CSV。无 NPU 时可用 `python3 -m pytest -q tools/tests` 验证 CPU 参考、比较器、模拟事件和报告逻辑。

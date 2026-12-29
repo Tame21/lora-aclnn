@@ -2,7 +2,7 @@
 
 面向昇腾 910B 的六个 Ascend C 自定义算子，支持 LoRA 投影、MoE 路由索引及 SwiGLU 逐行量化。使用 CANN 原生工具链生成独立的 `.run` 算子包。构建算子包和运行 [C++ 样例](examples/README.md) 无需安装 vLLM 或 PyTorch。
 
-[可选 PyTorch 扩展](torch_extension/README.md) 提供 `torch.ops.lora_aclnn`、Fake Tensor 实现、ACL Graph 测试和 TorchAir GE 转换器。
+[可选 PyTorch 扩展](torch_extension/README.md) 提供 C++ 组合入口。一次 `torch.ops.lora_aclnn.add_lora` 调用完成解码投影，`build_combined_lora_idx` 在当前 NPU 流上完成排序和路由索引计算。支持分段调用、Fake Tensor、ACL Graph 及 TorchAir GE。已有这六个算子的用户升级时只需重装扩展。
 
 ## 构建和安装
 
@@ -65,14 +65,14 @@ bash build.sh --system-gcc
 
 [构建配置](CMakeLists.txt) 同时编译 ACLNN、图原型和 Tiling 库。每个算子目录包含 `op_host` 下的原型、形状和类型推导、分块逻辑，以及 `op_kernel` 下的核函数和 Tiling 结构体。参见 [CANN 算子开发指南](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920/programug/Ascendcopdevg/asc-devkit/docs/zh/guide/programming_guide/advanced_programming/aclnn_operator_development/overview.md)。
 
-在已配置匹配版本的 PyTorch 和 torch-npu 的 910B 主机上，可运行以下命令。TorchAir GE 模式需在首次编译前[注册转换器](torch_extension/README.md#入图)。
+在已配置匹配版本的 PyTorch 和 torch-npu 的 910B 主机上，可运行以下命令。组合入口使用 [`get_lora_ge_backend` 接入 TorchAir GE](torch_extension/README.md#入图)。
 
 ```bash
 python -m pip install --no-build-isolation ./torch_extension
 python -m pytest -q -rs torch_extension/tests
 ```
 
-无 NPU 时可运行 [CPU 图结构测试](torch_extension/README.md#测试范围)。这些测试不执行 Ascend C 核函数。首版尚未在 910B 上验证实际构建、数值和图重放。
+无 NPU 时可运行 [CPU 图结构测试](torch_extension/README.md#测试范围)。这些测试不执行 Ascend C 核函数。组合入口的实际构建、数值和图重放请在 910B 上验证。
 
 ## A2 精度与性能测试
 
@@ -81,9 +81,10 @@ python -m pytest -q -rs torch_extension/tests
 ```bash
 python3 -m tools.accuracy --suite smoke --device 0 --fail-fast
 bash tools/run_a2.sh 0
+bash tools/run_a2.sh 0 --composite
 ```
 
-[A2 测试说明](tools/README.md) 包含单算子筛选、精度阈值、批量和秩设置及计时方法。批量脚本分别验证 eager 和 ACL Graph，结果保存在 `output/` 下的 JSON、CSV 和日志中。
+[A2 测试说明](tools/README.md) 包含算子筛选、精度阈值、批量和秩设置及计时方法。`run_a2.sh` 默认测试六个单算子，加上 `--composite` 后单独测试 C++ 组合入口。结果保存在 `output/` 下。
 
 ## 来源与许可
 

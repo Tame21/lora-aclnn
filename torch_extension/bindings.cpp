@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <array>
+#include <cstdint>
+#include <vector>
+
 #include <ATen/ATen.h>
 #include <c10/core/DeviceGuard.h>
 #include <torch/library.h>
@@ -101,6 +105,223 @@ std::tuple<Tensor, Tensor, Tensor> add_lora_swiglu_quant(const Tensor &gate_up,
     }
     return {act, y, scale};
 }
+
+// Keep all shape decisions on the host and all request-dependent values on
+// the current NPU stream. The composite paths reuse the ACLNN bindings above.
+bool is_index(const Tensor &t)
+{
+    return t.scalar_type() == at::kInt || t.scalar_type() == at::kLong;
+}
+
+Tensor token_indices(const Tensor &indices, const Tensor &matrix)
+{
+    TORCH_CHECK(indices.device() == matrix.device() && indices.dim() == 1 && is_index(indices),
+                "Expected 1D int32 or int64 LoRA indices on the same NPU");
+    const auto rows = matrix.size(0);
+    auto idx = (indices.numel() > rows ? indices.narrow(0, 0, rows) : indices).to(at::kLong).contiguous();
+    return idx.numel() < rows ? at::constant_pad_nd(idx, {0, rows - idx.numel()}, -1) : idx;
+}
+
+void check_matrix(const Tensor &x)
+{
+    TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1 && x.dim() == 2 &&
+                    (x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16) &&
+                    x.size(0) <= UINT32_MAX && x.size(1) > 0 && x.size(1) <= UINT32_MAX,
+                "Expected an fp16 or bf16 NPU matrix [tokens, width]");
+}
+
+void check_weight(const Tensor &w, const Tensor &matrix)
+{
+    TORCH_CHECK(w.device() == matrix.device() && w.scalar_type() == matrix.scalar_type() &&
+                    (w.dim() == 3 || (w.dim() == 4 && w.size(1) == 1)) &&
+                    w.size(0) > 0 && w.size(0) <= UINT32_MAX,
+                "Expected LoRA weights [slots, (1,) rows, cols] matching matrix device and dtype");
+}
+
+int64_t check_output(const Tensor &y, at::IntArrayRef widths, int64_t offset)
+{
+    check_matrix(y);
+    TORCH_CHECK(y.is_contiguous() && offset >= 0 && offset <= y.size(1),
+                "Expected contiguous y and a valid output offset");
+    int64_t end = offset;
+    for (const auto width : widths) {
+        TORCH_CHECK(width > 0 && width <= y.size(1) - end, "Invalid LoRA output slice");
+        end += width;
+    }
+    return end - offset;
+}
+
+void run_shrink_out(at::TensorList outputs, const Tensor &x, at::TensorList weights, const Tensor &idx,
+                    double scale)
+{
+    for (size_t i = 0; i < weights.size(); ++i) {
+        bgmv_shrink(x, weights[i].contiguous(), idx, outputs[i], scale);
+    }
+}
+
+std::vector<Tensor> run_shrink(const Tensor &x, at::TensorList weights, const Tensor &idx, double scale)
+{
+    std::vector<Tensor> outputs;
+    outputs.reserve(weights.size());
+    for (const auto &w : weights) {
+        // BGMV skips inactive rows. Each returned tensor must own its storage.
+        outputs.push_back(at::zeros({x.size(0), w.size(-2)}, x.options().dtype(at::kFloat)));
+    }
+    run_shrink_out(outputs, x, weights, idx, scale);
+    return outputs;
+}
+
+void run_expand(Tensor y, at::TensorList xs, at::TensorList weights, const Tensor &idx,
+                at::IntArrayRef widths, int64_t offset, int64_t total_width, bool add_inputs)
+{
+    if (!add_inputs) {
+        y.narrow(1, offset, total_width).zero_();
+    }
+    for (size_t i = 0; i < weights.size(); ++i) {
+        bgmv_expand_(xs[i].contiguous(), weights[i].contiguous(), idx, y, offset, widths[i]);
+        offset += widths[i];
+    }
+}
+
+void check_shrink(const Tensor &x, at::TensorList weights)
+{
+    check_matrix(x);
+    for (const auto &w : weights) {
+        check_weight(w, x);
+        const auto rank = w.size(-2);
+        TORCH_CHECK(w.size(-1) == x.size(1) && x.size(1) <= INT32_MAX &&
+                        rank > 0 && rank <= 64 && rank < x.size(1),
+                    "Expected A[slots, (1,) R, H] with 1 <= R <= 64 and R < H");
+    }
+}
+
+std::vector<Tensor> add_lora_shrink(const Tensor &x, at::TensorList weights, const Tensor &indices, double scale)
+{
+    check_shrink(x, weights);
+    const c10::DeviceGuard guard(x.device());
+    return run_shrink(x.contiguous(), weights, token_indices(indices, x), scale);
+}
+
+void add_lora_shrink_out(at::TensorList outputs, const Tensor &x, at::TensorList weights,
+                         const Tensor &indices, double scale)
+{
+    check_shrink(x, weights);
+    TORCH_CHECK(outputs.size() == weights.size(), "Expected one output per LoRA A weight");
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        const auto &out = outputs[i];
+        TORCH_CHECK(out.device() == x.device() && out.is_contiguous() && out.scalar_type() == at::kFloat &&
+                        out.dim() == 2 && out.size(0) == x.size(0) && out.size(1) == weights[i].size(-2),
+                    "Expected contiguous fp32 output [T,R] on the same NPU for slice ", i);
+    }
+    const c10::DeviceGuard guard(x.device());
+    // The preallocated API preserves caller-provided values for inactive rows.
+    run_shrink_out(outputs, x.contiguous(), weights, token_indices(indices, x), scale);
+}
+
+void add_lora_expand(Tensor y, at::TensorList xs, at::TensorList weights, const Tensor &indices,
+                     at::IntArrayRef widths, int64_t offset, bool add_inputs)
+{
+    TORCH_CHECK(xs.size() == weights.size() && widths.size() == weights.size(),
+                "Expected matching inputs, weights and slice counts");
+    const auto total_width = check_output(y, widths, offset);
+    // Check every slice before clearing or writing any part of the caller's y.
+    for (size_t i = 0; i < weights.size(); ++i) {
+        check_weight(weights[i], y);
+        const auto rank = weights[i].size(-1);
+        TORCH_CHECK(xs[i].device() == y.device() && xs[i].scalar_type() == at::kFloat &&
+                        xs[i].dim() == 2 && xs[i].size(0) == y.size(0) && xs[i].size(1) == rank &&
+                        rank > 0 && 64 % rank == 0 && rank <= widths[i] &&
+                        weights[i].size(-2) == widths[i] && y.size(1) <= INT32_MAX,
+                    "Expected fp32 x[T,R] and B[slots, (1,) W, R] with R dividing 64 and R <= W");
+    }
+    if (weights.empty() || y.size(0) == 0) {
+        return;
+    }
+    const c10::DeviceGuard guard(y.device());
+    run_expand(y, xs, weights, token_indices(indices, y), widths, offset, total_width, add_inputs);
+}
+
+std::array<Tensor, 4> four_weights(at::TensorList weights)
+{
+    std::array<Tensor, 4> padded;
+    for (size_t i = 0; i < padded.size(); ++i) {
+        padded[i] = i < weights.size() ? weights[i].contiguous() : padded[0];
+    }
+    return padded;
+}
+
+void add_lora(Tensor y, const Tensor &x, at::TensorList a, at::TensorList b, const Tensor &indices,
+              at::IntArrayRef widths, int64_t offset, double scale, bool add_inputs, bool use_fused)
+{
+    TORCH_CHECK(a.size() == b.size() && a.size() == widths.size(), "Expected matching A, B and slice counts");
+    check_matrix(x);
+    const auto total_width = check_output(y, widths, offset);
+    TORCH_CHECK(x.device() == y.device() && x.scalar_type() == y.scalar_type() && x.size(0) == y.size(0),
+                "Expected matching input and output batch, dtype and device");
+    if (a.empty() || x.size(0) == 0) {
+        return;
+    }
+    const auto rank = a[0].size(-2);
+    bool fused = use_fused && a.size() <= 4 && offset == 0 && x.size(1) % 16 == 0 && y.size(1) % 16 == 0 &&
+                 (rank == 8 || rank == 16 || rank == 32 || rank == 64);
+    bool bgmv = rank > 0 && 64 % rank == 0 && rank < x.size(1) &&
+                x.size(1) <= INT32_MAX && y.size(1) <= INT32_MAX;
+    for (size_t i = 0; i < a.size(); ++i) {
+        check_weight(a[i], x);
+        check_weight(b[i], y);
+        TORCH_CHECK(a[i].size(0) == a[0].size(0) && b[i].size(0) == a[0].size(0) &&
+                        a[i].size(-2) == rank && a[i].size(-1) == x.size(1) &&
+                        b[i].size(-2) == widths[i] && b[i].size(-1) == rank,
+                    "Incompatible A and B weights or output width for slice ", i);
+        fused &= widths[i] % 16 == 0;
+        bgmv &= rank <= widths[i];
+    }
+    TORCH_CHECK(fused || bgmv, "BGMV requires rank dividing 64, rank < input width and rank <= each slice");
+    const c10::DeviceGuard guard(y.device());
+    const auto idx = token_indices(indices, x);
+    if (fused) {
+        const auto wa = four_weights(a);
+        const auto wb = four_weights(b);
+        const auto z = lora_shrink_fused(x.contiguous(), wa[0], wa[1], wa[2], wa[3], idx, a.size(), scale);
+        lora_expand_fused(z, wb[0], wb[1], wb[2], wb[3], idx, y, add_inputs);
+    } else {
+        // All ranks match here. Clear the entire private workspace in one launch.
+        const auto buffers = at::zeros({static_cast<int64_t>(a.size()), x.size(0), rank},
+                                       x.options().dtype(at::kFloat));
+        const auto xs = buffers.unbind(0);
+        run_shrink_out(xs, x.contiguous(), a, idx, scale);
+        run_expand(y, xs, b, idx, widths, offset, total_width, add_inputs);
+    }
+}
+
+Tensor build_combined_lora_idx(const Tensor &dest, const Tensor &topk_ids, const Tensor &lora_indices,
+                               const Tensor &adapter_enabled, int64_t first_expert_idx, int64_t num_experts,
+                               int64_t top_k)
+{
+    const auto pairs = dest.numel();
+    TORCH_CHECK(dest.device().type() == c10::DeviceType::PrivateUse1 && topk_ids.device() == dest.device() &&
+                    lora_indices.device() == dest.device() && adapter_enabled.device() == dest.device(),
+                "Expected all routing tensors on the same NPU");
+    // FP32 sort keys must distinguish every valid destination and the sentinel.
+    TORCH_CHECK(pairs <= (1LL << 24), "FP32 routing supports at most 2^24 pairs");
+    TORCH_CHECK(is_index(dest) && is_index(topk_ids) && topk_ids.numel() == pairs &&
+                    top_k > 0 && top_k <= UINT32_MAX && pairs % top_k == 0 &&
+                    num_experts > 0 && num_experts <= UINT32_MAX && lora_indices.numel() <= UINT32_MAX &&
+                    adapter_enabled.numel() <= UINT32_MAX && adapter_enabled.numel() <= INT64_MAX / num_experts,
+                "Expected matching int32/int64 routing pairs, valid expert counts and top_k");
+    const c10::DeviceGuard guard(dest.device());
+    if (pairs == 0 || lora_indices.numel() == 0 || adapter_enabled.numel() == 0) {
+        return at::full({pairs}, -1, dest.options().dtype(at::kLong));
+    }
+    const auto flat = dest.reshape({-1}).contiguous();
+    auto keys = flat.to(at::kFloat);
+    keys.masked_fill_(keys.lt(0), pairs);
+    const auto inv = at::argsort(keys);
+    return combined_lora_idx_finalize(flat, topk_ids.reshape({-1}).contiguous(),
+                                      lora_indices.reshape({-1}).to(at::kLong).contiguous(),
+                                      adapter_enabled.reshape({-1}).to(at::kInt).contiguous(), inv,
+                                      first_expert_idx, num_experts, top_k);
+}
 } // namespace
 
 TORCH_LIBRARY_IMPL(lora_aclnn, PrivateUse1, m)
@@ -111,4 +332,9 @@ TORCH_LIBRARY_IMPL(lora_aclnn, PrivateUse1, m)
     m.impl("lora_expand_fused", &lora_expand_fused);
     m.impl("combined_lora_idx_finalize", &combined_lora_idx_finalize);
     m.impl("add_lora_swiglu_quant", &add_lora_swiglu_quant);
+    m.impl("add_lora_shrink", &add_lora_shrink);
+    m.impl("add_lora_shrink.out", &add_lora_shrink_out);
+    m.impl("add_lora_expand", &add_lora_expand);
+    m.impl("add_lora", &add_lora);
+    m.impl("build_combined_lora_idx", &build_combined_lora_idx);
 }

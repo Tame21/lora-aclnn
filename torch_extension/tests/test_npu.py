@@ -6,7 +6,7 @@ from importlib import import_module
 import pytest
 import torch
 
-from lora_aclnn import graph_ops, register_lora_ge_converters
+from lora_aclnn import get_lora_ge_backend, graph_ops
 
 pytest.importorskip("torch_npu")
 pytestmark = pytest.mark.skipif(not torch.npu.is_available(), reason="Ascend 910B required")
@@ -33,10 +33,14 @@ def _make_inputs(use_fused, dest_dtype=torch.int32, expert_dtype=torch.int64):
     }
 
 
-def _pipeline(dest, experts, slots, enabled, x, a, b, use_fused):
+def _pipeline(dest, experts, slots, enabled, x, a, b, use_fused, *, split=False):
     idx = graph_ops.build_combined_lora_idx(dest, experts, slots, enabled, 4, 2, 2)
     delta = x.new_full((x.shape[0], 128), -7)
-    graph_ops.add_lora(delta, x, [a, a], [b, b], idx, [64, 64], 0, 0.5, False, use_fused=use_fused)
+    if split:
+        z = graph_ops.add_lora_shrink(x, [a, a], idx, 0.5)
+        graph_ops.add_lora_expand(delta, z, [b, b], idx, [64, 64], 0, False)
+    else:
+        graph_ops.add_lora(delta, x, [a, a], [b, b], idx, [64, 64], 0, 0.5, False, use_fused=use_fused)
     act, quant, scale = torch.ops.lora_aclnn.add_lora_swiglu_quant(torch.ones_like(delta), delta, 2.0)
     return idx, delta, act, quant, scale
 
@@ -111,6 +115,86 @@ def test_lora_aclnn_graph_replay(use_fused):
     _check_routing_updates(inputs, replay)
 
 
+@pytest.mark.parametrize("add_inputs", [True, False])
+@torch.inference_mode()
+def test_combined_and_split_projection_replay(add_inputs):
+    # Nonzero offset forces BGMV. Two missing slot IDs must be padded with -1.
+    ops = torch.ops.lora_aclnn
+    x = torch.full((6, 32), 1 / 32, dtype=torch.bfloat16, device="npu")
+    a0 = x.new_ones((2, 8, 32))
+    a0[1].fill_(2)
+    a = [a0, -a0]
+    b = [x.new_full((2, 16, 8), 1 / 8), x.new_full((2, 32, 8), 1 / 4)]
+    slots = torch.tensor([1, -1, 2, 0], dtype=torch.int32, device="npu")
+
+    def project():
+        y = x.new_full((6, 56), 7)
+        split = y.clone()
+        ops.add_lora(y, x, a, b, slots, [16, 32], 3, 0.5, add_inputs, True)
+        z = ops.add_lora_shrink(x, a, slots, 0.5)
+        ops.add_lora_expand(split, z, b, slots, [16, 32], 3, add_inputs)
+        preallocated = [torch.full_like(buf, 9) for buf in z]
+        graph_ops.shrink(preallocated, x, a, slots, 0.5)
+        return y, split, z, preallocated
+
+    def check(outputs, values):
+        y, split, z, preallocated = outputs
+        shrink = torch.tensor(values, dtype=torch.float32).view(6, 1)
+        assert len(z) == 2
+        for got, existing, expected in zip(z, preallocated, (shrink, -shrink)):
+            torch.testing.assert_close(got.cpu(), expected.expand(6, 8), atol=0, rtol=0)
+            kept = expected.masked_fill(shrink == 0, 9)
+            torch.testing.assert_close(existing.cpu(), kept.expand(6, 8), atol=0, rtol=0)
+        # Preserve both sentinel regions, including in overwrite mode.
+        expected = torch.full((6, 56), 7, dtype=x.dtype)
+        base = 7 if add_inputs else 0
+        expected[:, 3:19] = base + shrink
+        expected[:, 19:51] = base - 2 * shrink
+        for got in (y, split):
+            torch.testing.assert_close(got.cpu(), expected, atol=0, rtol=0)
+
+    check(project(), [1, 0, 0, 0.5, 0, 0])
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        outputs = project()
+    for ids, values in (
+        ([2, 0, 1, -1], [0, 0.5, 1, 0, 0, 0]),
+        ([-1] * 4, [0] * 6),
+        ([1, -1, 2, 0], [1, 0, 0, 0.5, 0, 0]),
+    ):
+        slots.copy_(slots.new_tensor(ids))
+        graph.replay()
+        check(outputs, values)
+
+
+@torch.inference_mode()
+def test_composite_boundaries():
+    ops = torch.ops.lora_aclnn
+    inputs = _make_inputs(True)
+    x, a, b, slots = (inputs[name] for name in ("x", "a", "b", "slots"))
+    y = x.new_full((6, 128), 7)
+    # An invalid second weight must not clear the output or apply the first slice.
+    with pytest.raises(RuntimeError, match="Incompatible A and B"):
+        ops.add_lora(y, x, [a, a], [b, b[..., :4]], slots, [64, 64], 0, 1.0, False)
+    ops.add_lora(y, x, [], [], slots, [], 0, 1.0, False)
+    torch.testing.assert_close(y.cpu(), torch.full((6, 128), 7, dtype=x.dtype))
+    assert ops.add_lora_shrink(x[:0], [a], slots, 1.0)[0].shape == (0, 8)
+    # More slices than the fused kernels can accept. Clip the last slot ID and
+    # verify each slice writes only its own columns in the packed workspace path.
+    weights = [a * i for i in range(1, 6)]
+    result = x.new_full((6, 80), -7)
+    indices = slots.new_tensor([0, 1, -1, 2, 3, -1, 0])
+    ops.add_lora(result, x, weights, [b[..., :16, :]] * 5, indices, [16] * 5, 0, 1.0, False)
+    rows = torch.tensor([1, 2, 0, 3, 4, 0], dtype=x.dtype).view(-1, 1)
+    expected = torch.cat([rows.expand(-1, 16) * i for i in range(1, 6)], dim=1)
+    torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+    for disabled in ("slots", "enabled"):
+        args = [inputs[k][:0] if k == disabled else inputs[k] for k in ("dest", "experts", "slots", "enabled")]
+        idx = ops.build_combined_lora_idx(*args, 4, 2, 2)
+        torch.testing.assert_close(idx.cpu(), torch.full((6,), -1, dtype=torch.long))
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @torch.inference_mode()
 def test_shrink_fused_active_row_before_inactive(dtype):
@@ -147,10 +231,10 @@ def _npu_backend():
     return compiler.get_npu_backend(compiler_config=config)
 
 
-@pytest.mark.parametrize("use_fused", [True, False])
+@pytest.mark.parametrize("use_fused,split", [(True, False), (False, False), (False, True)])
 @torch.inference_mode()
-def test_lora_aclnn_compile_fullgraph(use_fused):
-    inputs = _make_inputs(use_fused)
+def test_lora_aclnn_compile_fullgraph(use_fused, split):
+    inputs = {**_make_inputs(use_fused), "split": split}
     backend = _npu_backend()
     compilations = 0
 
@@ -164,14 +248,13 @@ def test_lora_aclnn_compile_fullgraph(use_fused):
     assert compilations == 1
 
 
-@pytest.mark.parametrize("use_fused", [True, False])
+@pytest.mark.parametrize("use_fused,split", [(True, False), (False, False), (False, True)])
 @torch.inference_mode()
-def test_lora_aclnn_ascend_ir(use_fused):
-    inputs = _make_inputs(use_fused)
+def test_lora_aclnn_ascend_ir(use_fused, split):
+    inputs = {**_make_inputs(use_fused), "split": split}
     torchair = pytest.importorskip("torchair")
-    assert register_lora_ge_converters()
     config = torchair.CompilerConfig()
     config.mode = "max-autotune"
-    backend = torchair.get_npu_backend(compiler_config=config)
+    backend = get_lora_ge_backend(compiler_config=config)
     compiled = torch.compile(_pipeline, backend=backend, fullgraph=True, dynamic=False)
     _check_routing_updates(inputs, lambda: compiled(**inputs))

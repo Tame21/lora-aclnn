@@ -10,7 +10,18 @@ from types import SimpleNamespace
 import pytest
 import torch
 from tools import accuracy, benchmark, lora_runner
-from tools.lora_cases import EXPAND, FUSED_B, INDEX, OPS, QUANT, Case, accuracy_cases, make_inputs
+from tools.lora_cases import (
+    ADD_LORA,
+    BUILD_INDEX,
+    EXPAND,
+    FUSED_B,
+    INDEX,
+    OPS,
+    QUANT,
+    Case,
+    accuracy_cases,
+    make_inputs,
+)
 from tools.lora_reference import reference
 from tools.lora_validation import compare
 
@@ -21,6 +32,24 @@ def test_suite_names_and_coverage():
     assert len({c.name for c in cases}) == len(cases)
     assert {c.dtype for c in cases if c.op == INDEX} == {"i32-i32", "i32-i64", "i64-i32", "i64-i64"}
     assert {c.add for c in cases if c.op == FUSED_B} == {False, True}
+
+
+@pytest.mark.parametrize("cli, count", [(accuracy, 20), (benchmark, 18)])
+def test_composites_are_opt_in(cli, count, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["test", "--list"])
+    assert cli.main() == 0
+    default = capsys.readouterr().out.splitlines()
+    assert len(default) == count and not any(name.startswith((ADD_LORA + "-", BUILD_INDEX)) for name in default)
+    monkeypatch.setattr(sys, "argv", ["test", "--list", "--op", ADD_LORA, BUILD_INDEX])
+    assert cli.main() == 0
+    names = capsys.readouterr().out.splitlines()
+    assert any(name.startswith(BUILD_INDEX) for name in names)
+    for offset in (0, 3):
+        assert any(name.startswith(ADD_LORA + "-") and f"-offset{offset}-" in name for name in names)
+    if cli is accuracy:
+        monkeypatch.setattr(sys, "argv", ["test", "--list", "--case", names[0]])
+        assert cli.main() == 0
+        assert capsys.readouterr().out.strip() == names[0]
 
 
 def test_quant_zero_row_and_corruption():
@@ -100,6 +129,20 @@ def test_graph_cli_and_report(fake_npu, tmp_path, monkeypatch):
     assert fake_npu.replays == 2
     assert report["planned"] == len(report["results"]) == 4
     assert all(row["passed"] for row in report["results"])
+
+
+def test_composite_invocation_and_reset(monkeypatch):
+    case = Case(ADD_LORA, "bf16", 7, 8, (16, 32), offset=3, tail=13)
+    args = make_inputs(case, 1)
+    monkeypatch.setattr(lora_runner, "_operator", lambda op: lambda *args: args[0].add_(1))
+    call = lora_runner.Invocation(case, args, "cpu")
+    assert call.args[2][0] is not args[2][0] and call.args[3][1] is not args[3][1]
+    for _ in range(2):
+        torch.testing.assert_close(call.outputs()["y"], args[0] + 1)
+    ref = reference(case.op, args)
+    got = ref["y"].clone()
+    got[-1, 7] += 0.005  # Last ID is missing, so this must fail even below the BF16 tolerance.
+    assert compare(case, args, ref, {"y": got})["y"]["failed"] == 1
 
 
 def test_benchmark_resets_and_rejects_bad_outputs(fake_npu, tmp_path, monkeypatch):

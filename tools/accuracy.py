@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Validate the six LoRA operators against independent CPU references on Ascend 910B."""
+"""Validate individual and composite LoRA operators against CPU references on Ascend 910B."""
 
 import argparse
 import sys

@@ -13,6 +13,13 @@ python -m pytest -q -rs torch_extension/tests
 
 不要在安装后的 NPU 测试中把未编译的 `torch_extension/` 加入 `PYTHONPATH`，否则本地源码可能会遮盖已安装的动态库。
 
+从 0.1.0 升级到 0.2.0 时，六个 ACLNN 接口和 CANN 算子包保持不变。已有对应算子包且已加载环境的 A2 机器只需重装扩展，随后重启使用扩展的 Python 进程。下面指定系统 GCC，避免 Conda 编译器与系统 `libstdc++` 版本不匹配。
+
+```bash
+CC=/usr/bin/gcc CXX=/usr/bin/g++ python -m pip install \
+    --no-build-isolation --no-deps --force-reinstall ./torch_extension
+```
+
 ## 解码示例
 
 ```python
@@ -36,21 +43,48 @@ with torch.inference_mode():
     torch.testing.assert_close(y[:, 0].cpu(), torch.tensor([256.0, 256.0, 0.0], dtype=x.dtype))
 ```
 
-`graph_ops.add_lora` 原地更新连续的输出矩阵。每个切片接受形如 `A[L,R,H]` 和 `B[L,W,R]` 的权重，也支持在槽位维后插入一个大小为 1 的轴。负槽位表示停用。设置 `add_inputs=False` 时覆盖指定区域并清零其中的停用行。融合路径要求 1 至 4 个切片、秩为 8/16/32/64、偏移为 0 且输入、输出和切片宽度是 16 的倍数。其他可支持的形状走 BGMV。
+`graph_ops.add_lora` 只调用一次 `torch.ops.lora_aclnn.add_lora`。C++ 在当前 NPU 流上调用 ATen 和已有 ACLNN 接口。融合路径下发一对收缩和展开算子，BGMV 路径逐切片下发收缩和展开。两条路径都原地更新连续的 `y`，返回 `None`。一次 Python 调用可以下发多个设备任务。
+
+每个切片接受形如 `A[L,R,H]` 和 `B[L,W,R]` 的权重，也支持在槽位维后插入一个大小为 1 的轴。完整投影的各切片共用秩和槽位数。槽位索引支持一维 INT32/INT64，过长截断、过短用 `-1` 补齐，负值和越界值表示停用。`add_inputs=False` 时覆盖目标区间并清零其中的停用行，区间外的列不变。
+
+融合路径要求 1 至 4 个切片、秩为 8/16/32/64、偏移为 0 且输入、输出和切片宽度是 16 的倍数。传入 `use_fused=False` 或形状不符合融合条件时走 BGMV，要求秩为 1/2/4/8/16/32/64、小于输入宽度且不超过各切片宽度。这里组合的是解码投影和路由计算，未接入 vLLM 的 prefill GMM 调度。
+
+## C++ 组合接口
+
+以下示例与上面的 `decode` 共用输入。需要在两个阶段之间通信或处理 FP32 中间值时，可以分别调用收缩和展开。
+
+```python
+ops = torch.ops.lora_aclnn
+with torch.inference_mode():
+    z = ops.add_lora_shrink(x, [a], slots, 1.0)
+    split_y = torch.empty_like(y)
+    ops.add_lora_expand(split_y, z, [b], slots, [64], 0, False)
+    torch.testing.assert_close(split_y, y)
+```
+
+| `torch.ops.lora_aclnn` 入口 | 语义 |
+| --- | --- |
+| `add_lora(y, x, a, b, indices, widths, offset, scale, add_inputs, use_fused=True)` | 一次完成索引规范化、收缩和展开 |
+| `add_lora_shrink(x, weights, indices, scale)` | 逐切片 BGMV，返回独立的 FP32 矩阵列表，停用行置零 |
+| `add_lora_shrink.out(outputs, x, weights, indices, scale)` | 写入预分配的连续 FP32 矩阵列表，停用行保留原值，兼容 `graph_ops.shrink` |
+| `add_lora_expand(y, xs, weights, indices, widths, offset, add_inputs)` | 把逐切片 FP32 结果展开到 `y`，兼容 `graph_ops.expand` |
+| `build_combined_lora_idx(dest, topk_ids, lora_indices, adapter_enabled, first_expert_idx, num_experts, top_k)` | 展平路由对，将负目标排到末尾，排序后调用 `combined_lora_idx_finalize`，返回一维 INT64 索引 |
+
+组合索引要求有效目标位置构成从 0 开始的连续排列，`dest` 和 `topk_ids` 的元素数相同且能被 `top_k` 整除。FP32 排序键支持最多 2²⁴ 个路由对。没有可用的适配器时，返回全为 `-1` 的索引。
 
 ## 入图
 
-ACL Graph 使用 `torch.npu.graph` 捕获后，重放时原地更新等形状的槽位、路由、掩码和输入。融合与 BGMV 路径分别捕获。TorchAir 的 GE 模式在首次编译前调用注册函数，并遵循 [TorchAir 原地算子约定](https://github.com/Ascend/torchair/blob/master/docs/zh/custom_op_graph/in_place_op_cases.md)。
+ACL Graph 使用 `torch.npu.graph` 捕获 C++ 在当前流上下发的任务。重放时原地更新等形状的槽位、路由、掩码和输入。融合与 BGMV 路径分别捕获。ACL Graph 和 `npugraph_ex` 无需 GE 转换器。
+
+使用 TorchAir GE 编译组合入口时，请把原来的 `torchair.get_npu_backend(...)` 换成下面的 `get_lora_ge_backend(...)`。Dynamo 对每个组合调用保留一个算子节点。该后端在 AOT 处理原地写入之前，把组合调用展开成可跟踪的 ATen 操作与六个底层算子，并自动注册原有转换器。这样连续写入同一 `y` 的 BGMV 切片会保留依赖关系。分解函数仅在编译时使用。若只调用下表的六个底层算子，可继续使用 `register_lora_ge_converters()` 配合原 TorchAir 后端。参见 [TorchAir 原地算子约定](https://github.com/Ascend/torchair/blob/master/docs/zh/custom_op_graph/in_place_op_cases.md)。
 
 ```python
 import torchair
-from lora_aclnn import register_lora_ge_converters
+from lora_aclnn import get_lora_ge_backend
 
-if not register_lora_ge_converters():
-    raise RuntimeError("TorchAir is unavailable")
 config = torchair.CompilerConfig()
 config.mode = "max-autotune"
-backend = torchair.get_npu_backend(compiler_config=config)
+backend = get_lora_ge_backend(compiler_config=config)
 compiled = torch.compile(decode, backend=backend, fullgraph=True, dynamic=False)
 with torch.inference_mode():
     torch.testing.assert_close(compiled(x, a, b, slots), y)
@@ -71,8 +105,8 @@ with torch.inference_mode():
 
 [单卡测试](tests/test_npu.py)检查非默认流、ACL Graph 捕获与重放、全图编译和 GE。图用例在五组输入间切换，覆盖槽位更新、路由变化、停用和恢复适配器。缺少设备或 TorchAir 时相应用例会跳过，请检查 pytest 跳过记录。
 
-仅安装 PyTorch 和 pytest 的环境可从仓库根目录运行以下命令，检查 Meta 全图跟踪、索引补齐和转换器参数。该测试不执行 NPU 计算。
+仅安装 PyTorch 和 pytest 的环境可从仓库根目录运行以下命令，检查 Meta 全图跟踪、索引补齐和转换器参数。分解测试使用 CPU 模拟底层算子，通过 PyTorch AOT 验证排序、分段投影和输出写入顺序。该测试不执行 NPU 计算或实际 GE 编译。
 
 ```bash
-PYTHONPATH=./torch_extension python -m pytest -q torch_extension/tests/test_{graph,ge}.py
+PYTHONPATH=./torch_extension python -m pytest -q torch_extension/tests/test_{graph,ge,lowering}.py
 ```

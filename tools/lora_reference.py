@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Independent CPU references for the six LoRA ACLNN operators."""
+"""Independent CPU references for LoRA ACLNN calls and their C++ compositions."""
 
 import torch
 
@@ -54,6 +54,21 @@ def _lora_expand_fused(z1, wb0, wb1, wb2, wb3, indices, y, add_inputs):
     return {"y": result}
 
 
+def _add_lora(y, x, a, b, indices, widths, offset, scale, add_inputs, use_fused=True):
+    result = y.clone()
+    # Missing slot IDs never appear in _project's row groups.
+    indices = indices[: x.size(0)]
+    for wa, wb, width in zip(a, b, widths, strict=True):
+        z = x.new_zeros((x.size(0), wa.size(-2)), dtype=torch.float32)
+        _project(x, wa, indices, z, scale=scale)
+        target = result.narrow(1, offset, width)
+        if not add_inputs:
+            target.zero_()
+        _project(z, wb, indices, target, add=add_inputs)
+        offset += width
+    return {"y": result}
+
+
 def _add_lora_swiglu_quant(gate_up, delta=None, swiglu_limit=0.0):
     merged = gate_up.float()
     if delta is not None:
@@ -97,6 +112,14 @@ def _combined_lora_idx_finalize(
     return {"out": out}
 
 
+def _build_combined_lora_idx(dest, topk_ids, lora_indices, adapter_enabled, first_expert_idx, num_experts, top_k):
+    dest = dest.flatten()
+    inv = torch.argsort(dest.long().masked_fill(dest < 0, dest.numel()))
+    return _combined_lora_idx_finalize(
+        dest, topk_ids.flatten(), lora_indices, adapter_enabled, inv, first_expert_idx, num_experts, top_k
+    )
+
+
 _REFERENCES = {
     "bgmv_shrink": _bgmv_shrink,
     "bgmv_expand": _bgmv_expand,
@@ -104,12 +127,15 @@ _REFERENCES = {
     "lora_expand_fused": _lora_expand_fused,
     "add_lora_swiglu_quant": _add_lora_swiglu_quant,
     "combined_lora_idx_finalize": _combined_lora_idx_finalize,
+    "add_lora": _add_lora,
+    "build_combined_lora_idx": _build_combined_lora_idx,
 }
 
 
 @torch.inference_mode()
 def reference(op: str, args: tuple) -> dict[str, torch.Tensor]:
     """Evaluate the native schema's positional arguments without changing them."""
-    if any(isinstance(arg, torch.Tensor) and arg.device.type != "cpu" for arg in args):
+    values = (v for arg in args for v in (arg if isinstance(arg, list) else [arg]))
+    if any(isinstance(v, torch.Tensor) and v.device.type != "cpu" for v in values):
         raise ValueError("Reference inputs must be CPU tensors")
     return _REFERENCES[op](*args)

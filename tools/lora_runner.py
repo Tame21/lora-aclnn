@@ -13,25 +13,40 @@ from pathlib import Path
 
 import torch
 
-from .lora_cases import EXPAND, FUSED_A, FUSED_B, INDEX, MUTABLE, OPS, QUANT, SHRINK, make_inputs
+from .lora_cases import (
+    ADD_LORA,
+    BUILD_INDEX,
+    EXPAND,
+    FUSED_A,
+    FUSED_B,
+    INDEX,
+    MUTABLE,
+    OPS,
+    QUANT,
+    SHRINK,
+    SINGLE_OPS,
+    make_inputs,
+)
 from .lora_reference import reference
 from .lora_timing import measure
 from .lora_validation import compare
 
-OUTPUTS = {FUSED_A: ("z1",), QUANT: ("act", "y", "scale"), INDEX: ("out",)}
-GRAPH_INPUT = {SHRINK: 2, EXPAND: 2, FUSED_A: 5, FUSED_B: 5, QUANT: 0, INDEX: 3}
+OUTPUTS = {FUSED_A: ("z1",), QUANT: ("act", "y", "scale"), INDEX: ("out",), BUILD_INDEX: ("out",)}
+GRAPH_INPUT = {SHRINK: 2, EXPAND: 2, FUSED_A: 5, FUSED_B: 5, QUANT: 0, INDEX: 3, ADD_LORA: 4, BUILD_INDEX: 0}
 
 
 def common_args(parser, dtype, mode):
     parser.add_argument("--device", type=int, default=0, help="Logical NPU device index")
     parser.add_argument("--dtype", choices=("fp16", "bf16", "both"), default=dtype)
-    parser.add_argument("--op", nargs="+", choices=OPS, default=list(OPS), help="Operator(s) to run")
+    parser.add_argument("--op", nargs="+", choices=OPS, help="Operator(s) to run (default: six individual ACLNN ops)")
     parser.add_argument("--mode", choices=("eager", "graph", "both"), default=mode)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--list", action="store_true", help="List case names without loading torch-npu")
     parser.add_argument("--output", type=Path, help="JSON file (default: output/<suite>-<timestamp>.json)")
     parser.add_argument("--fail-fast", action="store_true")
     opts = parser.parse_args()
+    if opts.op is None:
+        opts.op = list(OPS if getattr(opts, "case", None) else SINGLE_OPS)
     if opts.device < 0:
         parser.error("--device must be nonnegative")
     if opts.output and opts.output.suffix.lower() != ".json":
@@ -58,7 +73,14 @@ def setup_device(index, selected):
     device = f"npu:{index}"
     torch.npu.set_device(device)
     for op in sorted(selected):
-        if not _operator(op).has_kernel_for_dispatch_key("PrivateUse1"):
+        try:
+            kernel = _operator(op)
+        except AttributeError as exc:
+            raise SystemExit(
+                f"{op}: installed lora-aclnn extension is missing this operator. Run "
+                "python -m pip install --no-build-isolation --no-deps --force-reinstall ./torch_extension"
+            ) from exc
+        if not kernel.has_kernel_for_dispatch_key("PrivateUse1"):
             raise SystemExit(
                 f"{op}: NPU implementation missing. Install ./torch_extension with --no-build-isolation "
                 "and remove the source tree from PYTHONPATH."
@@ -86,12 +108,17 @@ class Invocation:
     """Keep all graph inputs, output storage and the captured graph alive for replay."""
 
     def __init__(self, case, args, device):
+        def to_device(value):
+            if isinstance(value, list):
+                return [to_device(item) for item in value]
+            return value.to(device, copy=True) if isinstance(value, torch.Tensor) else value
+
         self.op = case.op
         self.fn = _operator(case.op)
-        self.args = tuple(v.to(device, copy=True) if isinstance(v, torch.Tensor) else v for v in args)
+        self.args = tuple(to_device(v) for v in args)
         self.graph = None
         self.reset = None
-        if case.op == EXPAND or (case.op == FUSED_B and case.add):
+        if case.op == EXPAND or (case.op in (FUSED_B, ADD_LORA) and case.add):
             dst = self.args[MUTABLE[case.op]]
             base = dst.clone()
             self.reset = lambda: dst.copy_(base)
@@ -130,14 +157,15 @@ class Invocation:
 def _benchmark(case, call, opts):
     samples = measure(call.run, call.reset, warmup=opts.warmup, iterations=opts.iters, repeats=opts.repeats)
     median = statistics.median(samples)
-    count = case.tokens * (case.top_k if case.op == INDEX else 1)
+    routing = case.op in (INDEX, BUILD_INDEX)
+    count = case.tokens * (case.top_k if routing else 1)
     return {
         "mean_us": statistics.fmean(samples),
         "median_us": median,
         "min_us": min(samples),
         "max_us": max(samples),
         "p95_us": statistics.quantiles(samples, n=100, method="inclusive")[94] if len(samples) > 1 else median,
-        "unit": "pairs/s" if case.op == INDEX else "tokens/s",
+        "unit": "pairs/s" if routing else "tokens/s",
         "throughput": count * 1e6 / median,
         "samples_us": samples,
     }

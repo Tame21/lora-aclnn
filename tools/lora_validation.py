@@ -3,7 +3,7 @@
 
 import torch
 
-from .lora_cases import EXPAND, FUSED_A, INDEX, QUANT, SHRINK, Case
+from .lora_cases import ADD_LORA, BUILD_INDEX, EXPAND, FUSED_A, INDEX, QUANT, SHRINK, Case
 
 # Absolute and relative tolerances after rounding the CPU result to the output dtype.
 TOLERANCES = {torch.float32: (1e-4, 1e-4), torch.float16: (2e-3, 2e-3), torch.bfloat16: (1e-2, 1e-2)}
@@ -11,12 +11,15 @@ TOLERANCES = {torch.float32: (1e-4, 1e-4), torch.float16: (2e-3, 2e-3), torch.bf
 
 def _exact_mask(case, args, key, expected):
     """Build a mask for sentinels, padding, zero rows and untouched columns."""
-    if case.op == INDEX:
+    if case.op in (INDEX, BUILD_INDEX):
         return True
     if case.op == QUANT:
         zero = expected["scale"] == 0
         return zero if key == "scale" else zero[:, None]
-    slots = args[2 if case.op in (SHRINK, EXPAND) else 5]
+    if case.op == ADD_LORA:
+        slots = torch.nn.functional.pad(args[4], (0, case.tokens - args[4].numel()), value=-1)
+    else:
+        slots = args[2 if case.op in (SHRINK, EXPAND) else 5]
     inactive = (slots < 0) | (slots >= case.slots)
     if case.op == FUSED_A:
         return inactive[None, :, None]

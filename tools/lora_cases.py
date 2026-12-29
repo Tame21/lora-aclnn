@@ -12,9 +12,12 @@ FUSED_A = "lora_shrink_fused"
 FUSED_B = "lora_expand_fused"
 QUANT = "add_lora_swiglu_quant"
 INDEX = "combined_lora_idx_finalize"
-OPS = (SHRINK, EXPAND, FUSED_A, FUSED_B, QUANT, INDEX)
+ADD_LORA = "add_lora"
+BUILD_INDEX = "build_combined_lora_idx"
+SINGLE_OPS = (SHRINK, EXPAND, FUSED_A, FUSED_B, QUANT, INDEX)
+OPS = (*SINGLE_OPS, ADD_LORA, BUILD_INDEX)
 DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16, "i32": torch.int32, "i64": torch.int64}
-MUTABLE = {SHRINK: 3, EXPAND: 3, FUSED_B: 6}
+MUTABLE = {SHRINK: 3, EXPAND: 3, FUSED_B: 6, ADD_LORA: 0}
 
 
 @dataclass(frozen=True)
@@ -38,14 +41,14 @@ class Case:
     @property
     def name(self):
         tag = f"{self.op}-{self.dtype}-t{self.tokens}"
-        if self.op == INDEX:
+        if self.op in (INDEX, BUILD_INDEX):
             return f"{tag}-k{self.top_k}"
         if self.op == QUANT:
             return f"{tag}-w{self.widths[0]}-delta{int(self.delta)}-clip{self.limit:g}"
         dims = "x".join(map(str, self.widths))
-        suffix = f"-offset{self.offset}" if self.op == EXPAND else ""
-        if self.op == FUSED_B:
-            suffix = "-add" if self.add else "-overwrite"
+        suffix = f"-offset{self.offset}" if self.op in (EXPAND, ADD_LORA) else ""
+        if self.op in (FUSED_B, ADD_LORA):
+            suffix += "-add" if self.add else "-overwrite"
         return f"{tag}-r{self.rank}-w{dims}{suffix}"
 
 
@@ -58,6 +61,8 @@ def accuracy_cases(dtypes, full):
         yield Case(FUSED_A, dt, 128, 8, (16,))
         for add in (True, False):
             yield Case(FUSED_B, dt, 7, 16, (80, 144), tail=16, add=add, four_d=True)
+            for offset in (0, 3):
+                yield Case(ADD_LORA, dt, 7, 16, (80, 144), offset=offset, tail=16 - offset, add=add, four_d=True)
         yield Case(QUANT, dt, 9, widths=(128,))
         yield Case(QUANT, dt, 9, widths=(64,), delta=False, limit=0.0)
         if not full:
@@ -86,7 +91,8 @@ def accuracy_cases(dtypes, full):
     # These ops are integer-only. Run each dtype pair once, independent of projection dtype.
     for dest, expert in product(("i32", "i64"), repeat=2):
         for t in (7, 127, 128, 129) if full else (7,):
-            yield Case(INDEX, f"{dest}-{expert}", t, top_k=2)
+            for op in (INDEX, BUILD_INDEX):
+                yield Case(op, f"{dest}-{expert}", t, top_k=2)
 
 
 def benchmark_cases(dtypes, tokens, rank, hidden, slices, slots, quant_width, top_k):
@@ -95,8 +101,12 @@ def benchmark_cases(dtypes, tokens, rank, hidden, slices, slots, quant_width, to
             for op in (SHRINK, EXPAND, FUSED_A, FUSED_B):
                 count = slices if op in (FUSED_A, FUSED_B) else 1
                 yield Case(op, dt, t, rank, (hidden,) * count, slots, mixed=False)
+            # Identical matrices and output stride. Only the offset changes dispatch.
+            for offset in (0, 3):
+                yield Case(ADD_LORA, dt, t, rank, (hidden,) * slices, slots, offset, 16 - offset, mixed=False)
             yield Case(QUANT, dt, t, widths=(quant_width,), mixed=False)
-        yield Case(INDEX, "i32-i64", t, slots=slots, top_k=top_k, mixed=False)
+        for op in (INDEX, BUILD_INDEX):
+            yield Case(op, "i32-i64", t, slots=slots, top_k=top_k, mixed=False)
 
 
 def make_inputs(case: Case, seed: int) -> tuple:
@@ -108,7 +118,7 @@ def make_inputs(case: Case, seed: int) -> tuple:
         # Include consecutive equal slots, negative and out-of-range IDs.
         pattern = torch.tensor([0, 0, 1, -1, case.slots, case.slots - 1, 2, 1, 1, 1, 1])
         slots = pattern[torch.arange(n) % len(pattern)]
-    if op == INDEX:
+    if op in (INDEX, BUILD_INDEX):
         dest_type, id_type = map(DTYPES.get, case.dtype.split("-"))
         pairs = n * case.top_k
         enabled = torch.ones(case.slots, dtype=torch.int32)
@@ -120,8 +130,11 @@ def make_inputs(case: Case, seed: int) -> tuple:
             experts[4::11] = 12
             enabled[1] = 0
             slots = slots[:-1]  # Last token is padding.
+        dest, experts = dest.to(dest_type), experts.to(id_type)
+        if op == BUILD_INDEX:
+            return dest.view(n, -1), experts.view(n, -1), slots, enabled, 4, 8, case.top_k
         inv = torch.argsort(dest.masked_fill(dest < 0, pairs))
-        return dest.to(dest_type), experts.to(id_type), slots, enabled, inv, 4, 8, case.top_k
+        return dest, experts, slots, enabled, inv, 4, 8, case.top_k
 
     dtype = DTYPES[case.dtype]
 
@@ -138,17 +151,24 @@ def make_inputs(case: Case, seed: int) -> tuple:
                 delta[0].zero_()
         return gate, delta, case.limit
 
-    def weight(w):
-        shape = (r, w) if op in (SHRINK, FUSED_A) else (w, r)
+    def weight(w, shrink=False):
+        shape = (r, w) if shrink else (w, r)
         stack = normal(case.slots, *shape, std=0.05)
         return stack.unsqueeze(1) if case.four_d else stack
 
     if op == SHRINK:
-        return normal(n, width), weight(width), slots, normal(n, r, target=torch.float32), case.scale
+        return normal(n, width), weight(width, shrink=True), slots, normal(n, r, target=torch.float32), case.scale
     if op == EXPAND:
         y = normal(n, case.offset + width + case.tail)
         return normal(n, r, target=torch.float32), weight(width), slots, y, case.offset, width
-    weights = [weight(w) for w in case.widths]
+    if op == ADD_LORA:
+        y = normal(n, case.offset + sum(case.widths) + case.tail)
+        a = [weight(width, shrink=True) for _ in case.widths]
+        b = [weight(w) for w in case.widths]
+        if case.mixed:
+            slots = slots[:-1].int()  # Exercise C++ int64 conversion and padding.
+        return y, normal(n, width), a, b, slots, list(case.widths), case.offset, case.scale, case.add, True
+    weights = [weight(w, shrink=op == FUSED_A) for w in case.widths]
     s = len(weights)
     weights.extend([weights[0]] * (4 - s))
     if op == FUSED_A:

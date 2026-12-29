@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Benchmark individual LoRA ACLNN calls and graph replays on Ascend 910B."""
+"""Benchmark individual or composite LoRA calls and graph replays on Ascend 910B."""
 
 import argparse
 import sys
@@ -8,7 +8,7 @@ from pathlib import Path
 if not __package__:  # Also support python tools/benchmark.py
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.lora_cases import EXPAND, FUSED_A, FUSED_B, QUANT, SHRINK, benchmark_cases
+from tools.lora_cases import ADD_LORA, EXPAND, FUSED_A, FUSED_B, QUANT, SHRINK, benchmark_cases
 from tools.lora_runner import common_args, run_suite
 
 
@@ -35,11 +35,11 @@ def main():
     selected = set(opts.op)
     if opts.warmup < 0:
         parser.error("--warmup must be nonnegative")
-    if SHRINK in selected and (opts.rank > 64 or opts.rank >= opts.hidden):
+    if selected & {SHRINK, ADD_LORA} and (opts.rank > 64 or opts.rank >= opts.hidden):
         parser.error("BGMV shrink requires rank <= 64 and rank < hidden")
     if EXPAND in selected and (opts.rank not in (1, 2, 4, 8, 16, 32, 64) or opts.rank > opts.hidden):
         parser.error("BGMV expand requires a power-of-two rank <= 64 and rank <= hidden")
-    if selected & {FUSED_A, FUSED_B} and (opts.rank not in (8, 16, 32, 64) or opts.hidden % 16):
+    if selected & {FUSED_A, FUSED_B, ADD_LORA} and (opts.rank not in (8, 16, 32, 64) or opts.hidden % 16):
         parser.error("Fused projections require rank 8, 16, 32 or 64 and hidden divisible by 16")
     if QUANT in selected and (opts.quant_width > 4096 or opts.quant_width % 64):
         parser.error("--quant-width must be a multiple of 64 in [64, 4096]")

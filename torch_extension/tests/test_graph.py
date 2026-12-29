@@ -33,12 +33,21 @@ def test_meta_fullgraph(use_fused):
     assert scale.shape == (6,) and scale.dtype == torch.float32
     assert len(captured) == 1
     names = [str(node.target) for node in captured[0].graph.nodes if str(node.target).startswith("lora_aclnn.")]
-    projections = (
-        ["lora_aclnn.lora_shrink_fused", "lora_aclnn.lora_expand_fused"]
-        if use_fused
-        else ["lora_aclnn.bgmv_shrink"] * 2 + ["lora_aclnn.bgmv_expand_"] * 2
-    )
-    assert names == ["lora_aclnn.combined_lora_idx_finalize", *projections, "lora_aclnn.add_lora_swiglu_quant"]
+    assert names == ["lora_aclnn.build_combined_lora_idx", "lora_aclnn.add_lora", "lora_aclnn.add_lora_swiglu_quant"]
+    assert all("sort" not in str(node.target) for node in captured[0].graph.nodes)
+
+
+def test_split_projection_meta():
+    x = torch.empty((5, 32), device="meta", dtype=torch.bfloat16)
+    a = [x.new_empty((4, 8, 32)), x.new_empty((4, 1, 16, 32))]
+    b = [x.new_empty((4, 32, 8)), x.new_empty((4, 1, 64, 16))]
+    slots = x.new_empty((3,), dtype=torch.int32)
+    xs = graph_ops.add_lora_shrink(x, a, slots, 1.0)
+    assert [t.shape for t in xs] == [(5, 8), (5, 16)]
+    assert all(t.dtype == torch.float32 for t in xs)
+    assert graph_ops.shrink(xs, x, a, slots, 0.5) is None
+    assert graph_ops.expand(x.new_empty((5, 100)), xs, b, slots, [32, 64], 3, True) is None
+    assert graph_ops.add_lora_shrink(x, [], slots, 1.0) == []
 
 
 def test_token_padding_and_clipping():

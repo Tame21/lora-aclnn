@@ -9,9 +9,9 @@ from . import (
     _schemas,  # noqa: F401 -- register schemas before loading C++ kernels
     graph_ops,
 )
-from .ge_converters import register_lora_ge_converters
+from .ge_converters import get_lora_ge_backend, register_lora_ge_converters
 
-__all__ = ["graph_ops", "register_lora_ge_converters"]
+__all__ = ["get_lora_ge_backend", "graph_ops", "register_lora_ge_converters"]
 
 # A source checkout can run the schema, fake tensor and converter tests on CPU.
 # Installed wheels load the dispatcher kernels after the schema definitions.

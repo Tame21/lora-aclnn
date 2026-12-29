@@ -2,12 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Run from an environment with the CANN toolkit and torch extension installed.
 set -eo pipefail
-if (( $# > 1 )) || [[ ! ${1:-0} =~ ^[0-9]+$ ]]; then
-    echo "Usage: bash tools/run_a2.sh [logical-device-id]" >&2
+if (( $# > 2 )) || [[ ! ${1:-0} =~ ^[0-9]+$ ]] || [[ $# == 2 && $2 != --composite ]]; then
+    echo "Usage: bash tools/run_a2.sh [logical-device-id] [--composite]" >&2
     exit 2
 fi
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 device=${1:-0}
+selection=()
+if [[ ${2:-} == --composite ]]; then
+    selection=(--op add_lora build_combined_lora_idx)
+fi
 vendor=${LORA_VENDOR:-"$PWD/install/vendors/lora_aclnn"}
 if [[ ! -f "$vendor/bin/set_env.bash" ]]; then
     echo 'Set LORA_VENDOR to the installed vendors/lora_aclnn directory.' >&2
@@ -21,9 +25,9 @@ out=$(mktemp -d "output/a2-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 echo "Reports: $out"
 status=0
 # Each benchmark has its own numerical precheck, even if other shapes fail.
-python3 -m tools.accuracy --suite full --mode both --device "$device" --output "$out/accuracy.json" \
+python3 -m tools.accuracy "${selection[@]}" --suite full --mode both --device "$device" --output "$out/accuracy.json" \
     2>&1 | tee "$out/accuracy.log" || status=1
-python3 -m tools.benchmark --dtype both --mode both --device "$device" --output "$out/benchmark.json" \
+python3 -m tools.benchmark "${selection[@]}" --dtype both --mode both --device "$device" --output "$out/benchmark.json" \
     2>&1 | tee "$out/benchmark.log" || status=1
 echo "Reports: $out"
 exit "$status"

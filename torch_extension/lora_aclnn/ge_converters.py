@@ -15,8 +15,46 @@ _LORA_OPS = (
 )
 
 
+def get_lora_ge_backend(**kwargs):
+    """Create a TorchAir GE backend for both composite and primitive operators."""
+    if not register_lora_ge_converters():
+        raise RuntimeError("TorchAir and the LoRA ACLNN operators are required for GE compilation")
+    import torchair
+
+    from . import _decompositions
+
+    backend = torchair.get_npu_backend(**kwargs)
+    targets = {}
+    for name in ("add_lora", "add_lora_shrink", "add_lora_expand", "build_combined_lora_idx"):
+        op = getattr(torch.ops.lora_aclnn, name)
+        targets[op] = targets[op.default] = getattr(_decompositions, name)
+    shrink = torch.ops.lora_aclnn.add_lora_shrink
+    targets[shrink.out] = _decompositions.shrink
+
+    def compile_ge(gm, example_inputs):
+        # AOT functionalizes mutable custom ops before applying its decomposition
+        # table. Expose each write to y first so GE can chain the ref outputs.
+        changed = False
+        for node in gm.graph.nodes:
+            if node.op != "call_function" or node.target not in targets:
+                continue
+            # Dynamo may retain the overload packet even for the five-argument
+            # preallocated form when the caller omitted the explicit ".out".
+            target = node.target
+            if target is shrink and len(node.args) + len(node.kwargs) == 5:
+                target = shrink.out
+            node.target = targets[target]
+            changed = True
+        if changed:
+            gm.graph.lint()
+            gm.recompile()
+        return backend(gm, example_inputs)
+
+    return compile_ge
+
+
 def register_lora_ge_converters() -> bool:
-    """Call before compiling a TorchAir GE graph.
+    """Register the six primitive converters. Use get_lora_ge_backend for composites.
 
     Return False when the extension or TorchAir is unavailable. A later call
     can retry after the dependencies are loaded. ACL Graph needs no converters.

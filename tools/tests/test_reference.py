@@ -42,6 +42,10 @@ def test_fused_two_slices_preserve_padding(add_inputs):
     assert out[0].tolist() == [bias + 64] * 16 + [bias - 32] * 32 + [5] * 16
     assert (out[1:, :48] == bias).all() and (out[:, 48:] == 5).all()
     assert (base == 5).all()
+    # Nonzero offset and one missing ID should shift the same two projections.
+    args = (base, x, [a, -a], [b1, b2], slots[:2].int(), [16, 32], 3, 0.5, add_inputs, True)
+    torch.testing.assert_close(reference("add_lora", args)["y"], out.roll(3, dims=1))
+    assert (base == 5).all()
 
 
 def test_swiglu_limit_zero_row_and_fp16_rounding():
@@ -69,5 +73,7 @@ def test_combined_indices_apply_permutation_and_filter_inactive_pairs():
     args = (dest, ids, slots, enabled, inv, 4, 2, 2)
     out = reference("combined_lora_idx_finalize", args)["out"]
     assert out.dtype == torch.long and out.tolist() == [3, -1, 2] + [-1] * 9
+    build_args = (dest.view(-1, 2), ids.view(-1, 2), slots, enabled, 4, 2, 2)
+    torch.testing.assert_close(reference("build_combined_lora_idx", build_args)["out"], out)
     inv[:3] = torch.tensor([-1, -1, dest.numel()])
     assert (reference("combined_lora_idx_finalize", args)["out"] == -1).all()
