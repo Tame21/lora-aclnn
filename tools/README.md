@@ -35,7 +35,45 @@ bash tools/run_a2.sh 0
 
 ## 测试 C++ 组合入口
 
-更新代码后请重新安装原生扩展。运行 `bash tools/run_a2.sh 0 --composite` 可在逻辑卡 0 上只测完整投影和路由索引，覆盖 eager 和 ACL Graph，报告保存在 `output/` 下。不传 `--composite` 时仍只跑六个单算子。如需指定参数或单独运行其中一项，使用以下命令。
+使用已安装的 0.2.0 扩展和对应算子包。若仍在使用 0.1.0，先[升级扩展](../torch_extension/README.md#安装)。在仓库根目录运行以下命令，逻辑设备号可替换。
+
+```bash
+# 首次快速检查
+bash tools/run_a2.sh 0 --composite --quick
+
+# 全量精度、性能和入图精度
+bash tools/run_a2.sh 0 --composite
+```
+
+脚本调用 [run_composites.py](run_composites.py)，覆盖 `add_lora`、`add_lora_shrink`、`add_lora_shrink.out`、`add_lora_expand` 和 `build_combined_lora_idx`。默认使用 FP16、BF16，整数路由独立测试 INT32/INT64 四种组合。各阶段独立启动 Python 进程。某个阶段失败后，后续阶段仍会运行。
+
+| 阶段 | 全量测试内容 | 报告 |
+| --- | --- | --- |
+| 精度及 ACL Graph | 36 组输入，分别跑 Eager 和 ACL Graph，共 72 项 | `accuracy.json` |
+| 性能 | 33 组输入，分别测 Eager 和 ACL Graph 重放，共 66 项 | `benchmark.json`、`benchmark.csv` |
+| npugraph_ex 入图精度 | 36 组静态全图编译，缺少独立包时尝试 TorchAir 的 `reduce-overhead` 后端 | `npugraph_ex.json` |
+| TorchAir GE 入图精度 | 36 组，使用 `get_lora_ge_backend` 和 `max-autotune` | `ge.json` |
+
+每次生成独立的 `output/composite-时间-随机后缀/` 目录。先查看 `summary.json` 各阶段的 `passed`、`completed`、`planned` 和 `failures`。若有失败，查看对应的 `.log` 和 JSON 里的 `error`、`checks`、`replays`。缺少所选后端、用例失败或报告不完整都会返回非零退出码。成功的编译用例会记录实际后端和编译次数。
+
+**入图精度**在同一张图上连续测试初始输入、切换激活和路由、全部停用、恢复初始输入。每次都保持原设备地址，恢复需要原地写入的缓冲区。逐轮检查 `eager_vs_cpu`、`graph_vs_cpu`、`graph_vs_eager`。例如 `changed.graph_vs_eager.y0` 表示切换输入后第一个输出切片与 Eager 不符。`torch.compile` 采用 `fullgraph=True, dynamic=False`，每组形状要求恰好编译一次。ACL Graph 的计时只测重放，编译后端仅测精度。
+
+**常用选项**可直接跟在 `--composite` 后。已在当前终端加载算子包环境时，也可以直接调用 Python 脚本。
+
+```bash
+# 只测 BF16 完整投影和路由，保留 Eager、ACL Graph 和 GE
+python3 -m tools.run_composites --device 0 --dtype bf16 --compile ge \
+    --op add_lora build_combined_lora_idx
+
+# 环境未安装编译后端时，仅测 Eager 和 ACL Graph
+bash tools/run_a2.sh 0 --composite --compile none
+
+# 单独复现某个编译后端的精度
+python3 -m tools.accuracy --device 0 --op add_lora_shrink.out --mode npugraph_ex --suite smoke
+python3 -m tools.accuracy --device 0 --op add_lora --mode ge --suite full
+```
+
+`--quick` 将精度和入图精度各缩减到 20 组形状，性能只测 16 tokens，预热 3 次、计时 3 轮、每轮 10 次。另可通过 `--compile-suite smoke` 单独缩减编译用例。用 `python3 -m tools.run_composites --list` 预览各阶段命令。自定义性能参数可直接运行以下命令。
 
 ```bash
 python3 -m tools.accuracy --op add_lora build_combined_lora_idx \
@@ -45,7 +83,8 @@ python3 -m tools.benchmark --op add_lora build_combined_lora_idx \
     --dtype both --mode both --device 0 --output output/composite-benchmark.json
 ```
 
-- `add_lora` 每次调用包括收缩和展开。用例名的 `offset0` 对应融合路径，`offset3` 触发逐切片 BGMV。两条路径使用相同输入、权重和输出行宽。精度测试覆盖累加、覆盖、短 INT32 槽位、无效行和切片外列。性能测试采用累加，要求 `--rank` 为 8、16、32 或 64，`--hidden` 是 16 的倍数且大于秩。
+- `add_lora` 每次调用包括收缩和展开。性能用例名的 `offset0` 对应融合路径，`offset3` 触发逐切片 BGMV。两条路径使用相同输入、权重和输出行宽。精度测试还覆盖五切片回退、累加、覆盖、短 INT32 槽位、无效行和切片外列。性能测试采用累加，要求 `--rank` 为 8、16、32 或 64，`--hidden` 是 16 的倍数且大于秩。
+- `add_lora_shrink` 为每片分配 FP32 输出，停用行清零。`add_lora_shrink.out` 使用预分配输出，停用行必须保留原值。`add_lora_expand` 验证不等宽切片、非零偏移、覆盖与累加。
 - `build_combined_lora_idx` 包括对二维输入展平、屏蔽无效目标、排序和生成索引。若要对照提前准备好逆排列的单算子，可在同一条 `--op` 列表中加入 `combined_lora_idx_finalize`。
 
 ## 单独运行精度测试
@@ -57,7 +96,7 @@ python3 -m tools.accuracy --suite full --op bgmv_expand --dtype bf16 --list
 python3 -m tools.accuracy --case bgmv_expand-bf16-t17-r8-w4097-offset3 --mode graph --seed 2026
 ```
 
-默认 `smoke` 在 eager 模式下执行 20 组输入。`full` 有 92 组，`--mode both` 将每组分别在 eager 和 ACL Graph 下运行，共 184 项。`graph` 用与验证阶段不同的槽位、掩码或激活进行捕获，随后原地更新输入并校验重放输出。TorchAir GE 编译另外由 [test_npu.py](../torch_extension/tests/test_npu.py) 覆盖。
+默认单算子 `smoke` 在 eager 模式下执行 20 组输入。`full` 有 92 组，`--mode both` 将每组分别在 eager 和 ACL Graph 下运行，共 184 项。`graph` 用与验证阶段不同的槽位、掩码或激活进行捕获，随后原地更新输入并校验重放输出。跨算子的路由、投影和量化流水线可另用 [test_npu.py](../torch_extension/tests/test_npu.py) 检查。
 
 | 算子 | 重点用例 |
 | --- | --- |

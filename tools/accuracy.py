@@ -16,7 +16,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("smoke", "full"), default="smoke")
     parser.add_argument("--case", help="Exact name from --suite full --list, overrides suite selection")
-    opts, dtypes = common_args(parser, dtype="both", mode="eager")
+    opts, dtypes = common_args(parser, dtype="both", mode="eager", allow_compile=True)
     cases = accuracy_cases(dtypes, opts.suite == "full" or opts.case is not None)
     return run_suite(opts, (case for case in cases if opts.case is None or case.name == opts.case))
 

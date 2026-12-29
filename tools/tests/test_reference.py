@@ -5,7 +5,9 @@ import math
 
 import pytest
 import torch
+from tools.lora_cases import ADD_EXPAND, ADD_SHRINK, ADD_SHRINK_OUT, Case, make_inputs
 from tools.lora_reference import reference
+from tools.lora_validation import compare
 
 
 def test_bgmv_preserves_skipped_rows_and_neighbor_columns():
@@ -46,6 +48,48 @@ def test_fused_two_slices_preserve_padding(add_inputs):
     args = (base, x, [a, -a], [b1, b2], slots[:2].int(), [16, 32], 3, 0.5, add_inputs, True)
     torch.testing.assert_close(reference("add_lora", args)["y"], out.roll(3, dims=1))
     assert (base == 5).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_split_shrink_and_expand_with_short_indices(dtype):
+    x = torch.ones(4, 16, dtype=dtype)
+    a = [x.new_ones((1, 2, 16)), x.new_full((1, 1, 4, 16), -0.5)]
+    slots = torch.tensor([0, 1, -1], dtype=torch.int32)
+    buffers = [torch.full((4, 2), 7.0), torch.full((4, 4), 9.0)]
+    args = (x, a, slots, -0.5)
+    new = reference(ADD_SHRINK, args)
+    reused = reference(ADD_SHRINK_OUT, (buffers, *args))
+    assert list(new) == list(reused) == ["y0", "y1"]
+    for i, (rank, value, sentinel) in enumerate(((2, -8, 7), (4, 4, 9))):
+        key = f"y{i}"
+        assert new[key].dtype == reused[key].dtype == torch.float32
+        assert new[key].tolist() == [[value] * rank] + [[0] * rank] * 3
+        assert reused[key].tolist() == [[value] * rank] + [[sentinel] * rank] * 3
+        assert (buffers[i] == sentinel).all()
+
+    y = x.new_full((4, 11), 3)
+    b = [x.new_ones((1, 3, 2)), x.new_ones((1, 1, 5, 4))]
+    for add in (True, False):
+        out = reference(ADD_EXPAND, (y, list(reused.values()), b, slots, [3, 5], 1, add))["y"]
+        base = 3 if add else 0
+        assert out[0].tolist() == [3] + [base - 16] * 3 + [base + 16] * 5 + [3, 3]
+        assert out[1:].tolist() == [[3] + [base] * 8 + [3, 3]] * 3
+        assert (y == 3).all()
+
+
+@pytest.mark.parametrize("op", [ADD_SHRINK, ADD_SHRINK_OUT, ADD_EXPAND])
+def test_split_inactive_rows_are_exact(op):
+    case = Case(op, "fp16", 7, 8, (32, 32), offset=3, tail=5, add=False)
+    args = make_inputs(case, 2026)
+    expected = reference(op, args)
+    got = {k: v.clone() for k, v in expected.items()}
+    key = "y" if op == ADD_EXPAND else "y1"
+    # The last ID is missing. A difference smaller than the numeric tolerance
+    # must still be flagged here, even on a non-leading shrink slice.
+    got[key][-1, 4] += 1e-5
+    checks = compare(case, args, expected, got)
+    assert checks[key]["failed"] == 1
+    assert sum(c["failed"] for c in checks.values()) == 1
 
 
 def test_swiglu_limit_zero_row_and_fp16_rounding():

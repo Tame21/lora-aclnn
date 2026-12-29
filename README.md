@@ -84,7 +84,9 @@ bash tools/run_a2.sh 0
 bash tools/run_a2.sh 0 --composite
 ```
 
-[A2 测试说明](tools/README.md) 包含算子筛选、精度阈值、批量和秩设置及计时方法。`run_a2.sh` 默认测试六个单算子，加上 `--composite` 后单独测试 C++ 组合入口。结果保存在 `output/` 下。
+`run_a2.sh` 默认测试六个单算子。加上 `--composite` 后运行[组合算子测试脚本](tools/run_composites.py)，核对五种 C++ 调用方式的 Eager 精度、ACL Graph 重放精度、`torch.compile` 入图精度，并测量 Eager 和 ACL Graph 性能。已有 0.2.0 扩展时只需更新脚本。可先加 `--quick` 快速检查，结果见 `output/composite-*/summary.json` 和 `benchmark.csv`。
+
+[A2 测试说明](tools/README.md#测试-c-组合入口) 包含入图后端选择、算子筛选、精度阈值、批量和秩设置及计时方法。
 
 ## 来源与许可
 

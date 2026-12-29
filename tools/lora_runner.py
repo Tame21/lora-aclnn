@@ -14,8 +14,12 @@ from pathlib import Path
 import torch
 
 from .lora_cases import (
+    ADD_EXPAND,
     ADD_LORA,
+    ADD_SHRINK,
+    ADD_SHRINK_OUT,
     BUILD_INDEX,
+    COMPOSITE_OPS,
     EXPAND,
     FUSED_A,
     FUSED_B,
@@ -23,23 +27,26 @@ from .lora_cases import (
     MUTABLE,
     OPS,
     QUANT,
-    SHRINK,
     SINGLE_OPS,
+    SLOT_INPUT,
     make_inputs,
 )
+from .lora_compile import compile_call
 from .lora_reference import reference
 from .lora_timing import measure
 from .lora_validation import compare
 
 OUTPUTS = {FUSED_A: ("z1",), QUANT: ("act", "y", "scale"), INDEX: ("out",), BUILD_INDEX: ("out",)}
-GRAPH_INPUT = {SHRINK: 2, EXPAND: 2, FUSED_A: 5, FUSED_B: 5, QUANT: 0, INDEX: 3, ADD_LORA: 4, BUILD_INDEX: 0}
+GRAPH_INPUT = {**SLOT_INPUT, QUANT: 0, INDEX: 3, BUILD_INDEX: 0}
+COMPILED_MODES = ("npugraph_ex", "ge")
 
 
-def common_args(parser, dtype, mode):
+def common_args(parser, dtype, mode, *, allow_compile=False):
     parser.add_argument("--device", type=int, default=0, help="Logical NPU device index")
     parser.add_argument("--dtype", choices=("fp16", "bf16", "both"), default=dtype)
     parser.add_argument("--op", nargs="+", choices=OPS, help="Operator(s) to run (default: six individual ACLNN ops)")
-    parser.add_argument("--mode", choices=("eager", "graph", "both"), default=mode)
+    modes = ("eager", "graph", "both") + (COMPILED_MODES if allow_compile else ())
+    parser.add_argument("--mode", choices=modes, default=mode, help="graph = ACL Graph, both = eager + ACL Graph")
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--list", action="store_true", help="List case names without loading torch-npu")
     parser.add_argument("--output", type=Path, help="JSON file (default: output/<suite>-<timestamp>.json)")
@@ -55,7 +62,9 @@ def common_args(parser, dtype, mode):
 
 
 def _operator(name):
-    return getattr(torch.ops.lora_aclnn, "bgmv_expand_" if name == EXPAND else name).default
+    packet, _, overload = name.partition(".")
+    op = getattr(torch.ops.lora_aclnn, "bgmv_expand_" if name == EXPAND else packet)
+    return getattr(op, overload or "default")
 
 
 def setup_device(index, selected):
@@ -118,7 +127,7 @@ class Invocation:
         self.args = tuple(to_device(v) for v in args)
         self.graph = None
         self.reset = None
-        if case.op == EXPAND or (case.op in (FUSED_B, ADD_LORA) and case.add):
+        if case.op == EXPAND or (case.op in (FUSED_B, ADD_LORA, ADD_EXPAND) and case.add):
             dst = self.args[MUTABLE[case.op]]
             base = dst.clone()
             self.reset = lambda: dst.copy_(base)
@@ -138,6 +147,26 @@ class Invocation:
             self.captured = self.fn(*self.args)
         changing.copy_(original)
 
+    def compile(self, mode):
+        op = self.fn
+        dst = MUTABLE.get(self.op)
+
+        def invoke(*args):
+            result = op(*args)
+            return args[dst] if dst is not None else result
+
+        self.fn = compile_call(invoke, mode)
+
+    def update(self, cpu_args, positions):
+        # Keep captured addresses, including each member of a Tensor[] argument.
+        for pos in positions:
+            dst, src = self.args[pos], cpu_args[pos]
+            if isinstance(dst, list):
+                for target, value in zip(dst, src, strict=True):
+                    target.copy_(value)
+            else:
+                dst.copy_(src)
+
     def run(self):
         if self.graph is None:
             return self.fn(*self.args)
@@ -148,6 +177,9 @@ class Invocation:
         if self.reset:
             self.reset()
         result = self.run()
+        if self.op in (ADD_SHRINK, ADD_SHRINK_OUT):
+            values = self.args[0] if self.op == ADD_SHRINK_OUT else result
+            return {f"y{i}": value for i, value in enumerate(values)}
         if self.op in MUTABLE:
             return {"y": self.args[MUTABLE[self.op]]}
         values = result if isinstance(result, tuple) else (result,)
@@ -171,14 +203,79 @@ def _benchmark(case, call, opts):
     }
 
 
+def _replay_inputs(case, args):
+    """Change tensor contents, keeping all shapes, strides and host attributes fixed."""
+    if case.op == BUILD_INDEX:
+        dest, _, slots, enabled = args[:4]
+        changed = {
+            0: dest.flatten().roll(1).view_as(dest),
+            2: (slots + 1) % case.slots,
+            3: torch.ones_like(enabled),
+        }
+        disabled = {3: torch.zeros_like(enabled)}
+    else:
+        pos = SLOT_INPUT[case.op]
+        slots = args[pos]
+        activation = 0 if case.op == ADD_SHRINK else 1
+        x = args[activation]
+        changed = {
+            pos: (slots + 1) % case.slots,
+            activation: [-v for v in x] if isinstance(x, list) else -x,
+        }
+        disabled = {pos: torch.full_like(slots, -1)}
+    positions = set(changed)
+    if case.op in MUTABLE:
+        # In particular, shrink.out must preserve the original inactive rows,
+        # not the results left by the preceding replay.
+        positions.add(MUTABLE[case.op])
+    for name, updates in (("initial", {}), ("changed", changed), ("disabled", disabled), ("restored", {})):
+        yield name, tuple(updates.get(i, arg) for i, arg in enumerate(args)), positions
+
+
+def _check_replays(case, args, device, call):
+    eager = Invocation(case, args, device)
+    replays = {}
+    for name, current, positions in _replay_inputs(case, args):
+        call.update(current, positions)
+        eager.update(current, positions)
+        expected = reference(case.op, current)
+        baseline = {k: t.cpu() for k, t in eager.outputs().items()}
+        actual = {k: t.cpu() for k, t in call.outputs().items()}
+        checks = {
+            "eager_vs_cpu": compare(case, current, expected, baseline),
+            "graph_vs_cpu": compare(case, current, expected, actual),
+            "graph_vs_eager": compare(case, current, baseline, actual),
+        }
+        replays[name] = checks
+    failures = [
+        f"{state}.{comparison}.{key}"
+        for state, groups in replays.items()
+        for comparison, outputs in groups.items()
+        for key, metrics in outputs.items()
+        if not metrics["passed"]
+    ]
+    # Keep the original per-output checks for consumers of accuracy.json.
+    result = {"passed": not failures, "checks": replays["initial"]["graph_vs_cpu"], "replays": replays}
+    if failures:
+        result["error"] = "Failed comparisons: " + ", ".join(failures)
+    return result
+
+
 def _run_case(case, mode, opts, device, benchmark):
     args = make_inputs(case, opts.seed)
-    expected = reference(case.op, args)
     call = Invocation(case, args, device)
     if mode == "graph":
         call.capture()
-    checks = compare(case, args, expected, call.outputs())
-    result = {"passed": all(check["passed"] for check in checks.values()), "checks": checks}
+    elif mode in COMPILED_MODES:
+        call.compile(mode)
+    if not benchmark and mode != "eager" and case.op in COMPOSITE_OPS:
+        result = _check_replays(case, args, device, call)
+    else:
+        expected = reference(case.op, args)
+        checks = compare(case, args, expected, call.outputs())
+        result = {"passed": all(check["passed"] for check in checks.values()), "checks": checks}
+    if mode in COMPILED_MODES:
+        result.update(backend=call.fn.backend_name, compilations=call.fn.compilations)
     if benchmark and result["passed"]:
         result["timing"] = _benchmark(case, call, opts)
     return result
@@ -269,6 +366,14 @@ def run_suite(opts, cases, *, benchmark=False):
                     f"PASS median={t['median_us']:.3f} us p95={t['p95_us']:.3f} us {t['throughput']:.0f} {t['unit']}",
                     flush=True,
                 )
+            elif "replays" in row:
+                replays = row["replays"]
+                maxima = {
+                    group: max(m["max_abs"] for checks in replays.values() for m in checks[group].values())
+                    for group in ("graph_vs_cpu", "graph_vs_eager")
+                }
+                details = f" {row['backend']} compilations={row['compilations']}" if mode in COMPILED_MODES else ""
+                print(f"PASS states={len(replays)}{details} max_abs={maxima}", flush=True)
             else:
                 print("PASS max_abs", {k: v["max_abs"] for k, v in row["checks"].items()}, flush=True)
     print(f"Completed {len(report['results'])}/{report['planned']}, failed {failed}. Report: {path}")

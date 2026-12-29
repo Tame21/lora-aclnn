@@ -13,11 +13,25 @@ FUSED_B = "lora_expand_fused"
 QUANT = "add_lora_swiglu_quant"
 INDEX = "combined_lora_idx_finalize"
 ADD_LORA = "add_lora"
+ADD_SHRINK = "add_lora_shrink"
+ADD_SHRINK_OUT = "add_lora_shrink.out"
+ADD_EXPAND = "add_lora_expand"
 BUILD_INDEX = "build_combined_lora_idx"
 SINGLE_OPS = (SHRINK, EXPAND, FUSED_A, FUSED_B, QUANT, INDEX)
-OPS = (*SINGLE_OPS, ADD_LORA, BUILD_INDEX)
+COMPOSITE_OPS = (ADD_LORA, ADD_SHRINK, ADD_SHRINK_OUT, ADD_EXPAND, BUILD_INDEX)
+OPS = (*SINGLE_OPS, *COMPOSITE_OPS)
 DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16, "i32": torch.int32, "i64": torch.int64}
-MUTABLE = {SHRINK: 3, EXPAND: 3, FUSED_B: 6, ADD_LORA: 0}
+MUTABLE = {SHRINK: 3, EXPAND: 3, FUSED_B: 6, ADD_LORA: 0, ADD_SHRINK_OUT: 0, ADD_EXPAND: 0}
+SLOT_INPUT = {
+    SHRINK: 2,
+    EXPAND: 2,
+    FUSED_A: 5,
+    FUSED_B: 5,
+    ADD_LORA: 4,
+    ADD_SHRINK: 2,
+    ADD_SHRINK_OUT: 3,
+    ADD_EXPAND: 3,
+}
 
 
 @dataclass(frozen=True)
@@ -46,8 +60,8 @@ class Case:
         if self.op == QUANT:
             return f"{tag}-w{self.widths[0]}-delta{int(self.delta)}-clip{self.limit:g}"
         dims = "x".join(map(str, self.widths))
-        suffix = f"-offset{self.offset}" if self.op in (EXPAND, ADD_LORA) else ""
-        if self.op in (FUSED_B, ADD_LORA):
+        suffix = f"-offset{self.offset}" if self.op in (EXPAND, ADD_LORA, ADD_EXPAND) else ""
+        if self.op in (FUSED_B, ADD_LORA, ADD_EXPAND):
             suffix += "-add" if self.add else "-overwrite"
         return f"{tag}-r{self.rank}-w{dims}{suffix}"
 
@@ -59,14 +73,20 @@ def accuracy_cases(dtypes, full):
         yield Case(FUSED_A, dt, 7, 16, (256, 256), four_d=True)
         # More rows than AIVs so a core must write active and inactive rows in succession.
         yield Case(FUSED_A, dt, 128, 8, (16,))
+        for op in (ADD_SHRINK, ADD_SHRINK_OUT):
+            yield Case(op, dt, 7, 16, (256, 256), scale=-0.5, four_d=True)
         for add in (True, False):
             yield Case(FUSED_B, dt, 7, 16, (80, 144), tail=16, add=add, four_d=True)
+            yield Case(ADD_EXPAND, dt, 7, 16, (80, 144), offset=3, tail=13, add=add, four_d=True)
             for offset in (0, 3):
                 yield Case(ADD_LORA, dt, 7, 16, (80, 144), offset=offset, tail=16 - offset, add=add, four_d=True)
         yield Case(QUANT, dt, 9, widths=(128,))
         yield Case(QUANT, dt, 9, widths=(64,), delta=False, limit=0.0)
         if not full:
             continue
+        yield Case(ADD_LORA, dt, 49, 32, (4096, 1024), scale=-0.5)
+        # Five slices force the packed BGMV workspace even with aligned widths and zero offset.
+        yield Case(ADD_LORA, dt, 17, 8, (128, 32, 16, 64, 48), add=False)
         for r, k in [(1, 33), (2, 256), (4, 257), (7, 513), (16, 4096), (32, 11776), (64, 11777)]:
             yield Case(SHRINK, dt, 49, r, (k,), scale=-0.5, four_d=True)
         for r in (1, 2, 4, 8, 16, 32, 64):
@@ -98,8 +118,8 @@ def accuracy_cases(dtypes, full):
 def benchmark_cases(dtypes, tokens, rank, hidden, slices, slots, quant_width, top_k):
     for t in tokens:
         for dt in dtypes:
-            for op in (SHRINK, EXPAND, FUSED_A, FUSED_B):
-                count = slices if op in (FUSED_A, FUSED_B) else 1
+            for op in (SHRINK, EXPAND, FUSED_A, FUSED_B, ADD_SHRINK, ADD_SHRINK_OUT, ADD_EXPAND):
+                count = 1 if op in (SHRINK, EXPAND) else slices
                 yield Case(op, dt, t, rank, (hidden,) * count, slots, mixed=False)
             # Identical matrices and output stride. Only the offset changes dispatch.
             for offset in (0, 3):
@@ -161,12 +181,20 @@ def make_inputs(case: Case, seed: int) -> tuple:
     if op == EXPAND:
         y = normal(n, case.offset + width + case.tail)
         return normal(n, r, target=torch.float32), weight(width), slots, y, case.offset, width
-    if op == ADD_LORA:
+    if op in (ADD_LORA, ADD_SHRINK, ADD_SHRINK_OUT, ADD_EXPAND) and case.mixed:
+        slots = slots[:-1].int()  # Exercise C++ int64 conversion and padding.
+    if op in (ADD_SHRINK, ADD_SHRINK_OUT):
+        args = (normal(n, width), [weight(width, shrink=True) for _ in case.widths], slots, case.scale)
+        if op == ADD_SHRINK_OUT:
+            return [normal(n, r, target=torch.float32) for _ in case.widths], *args
+        return args
+    if op in (ADD_LORA, ADD_EXPAND):
         y = normal(n, case.offset + sum(case.widths) + case.tail)
+        if op == ADD_EXPAND:
+            xs = [normal(n, r, target=torch.float32) for _ in case.widths]
+            return y, xs, [weight(w) for w in case.widths], slots, list(case.widths), case.offset, case.add
         a = [weight(width, shrink=True) for _ in case.widths]
         b = [weight(w) for w in case.widths]
-        if case.mixed:
-            slots = slots[:-1].int()  # Exercise C++ int64 conversion and padding.
         return y, normal(n, width), a, b, slots, list(case.widths), case.offset, case.scale, case.add, True
     weights = [weight(w, shrink=op == FUSED_A) for w in case.widths]
     s = len(weights)

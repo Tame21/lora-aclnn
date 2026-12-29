@@ -3,7 +3,17 @@
 
 import torch
 
-from .lora_cases import ADD_LORA, BUILD_INDEX, EXPAND, FUSED_A, INDEX, QUANT, SHRINK, Case
+from .lora_cases import (
+    ADD_SHRINK,
+    ADD_SHRINK_OUT,
+    BUILD_INDEX,
+    FUSED_A,
+    INDEX,
+    QUANT,
+    SHRINK,
+    SLOT_INPUT,
+    Case,
+)
 
 # Absolute and relative tolerances after rounding the CPU result to the output dtype.
 TOLERANCES = {torch.float32: (1e-4, 1e-4), torch.float16: (2e-3, 2e-3), torch.bfloat16: (1e-2, 1e-2)}
@@ -16,14 +26,13 @@ def _exact_mask(case, args, key, expected):
     if case.op == QUANT:
         zero = expected["scale"] == 0
         return zero if key == "scale" else zero[:, None]
-    if case.op == ADD_LORA:
-        slots = torch.nn.functional.pad(args[4], (0, case.tokens - args[4].numel()), value=-1)
-    else:
-        slots = args[2 if case.op in (SHRINK, EXPAND) else 5]
+    slots = args[SLOT_INPUT[case.op]][: case.tokens]
+    if slots.numel() < case.tokens:
+        slots = torch.nn.functional.pad(slots, (0, case.tokens - slots.numel()), value=-1)
     inactive = (slots < 0) | (slots >= case.slots)
     if case.op == FUSED_A:
         return inactive[None, :, None]
-    if case.op == SHRINK:
+    if case.op in (SHRINK, ADD_SHRINK, ADD_SHRINK_OUT):
         return inactive[:, None]
     columns = torch.arange(expected[key].size(1))
     return inactive[:, None] | (columns < case.offset) | (columns >= case.offset + sum(case.widths))

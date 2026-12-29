@@ -54,19 +54,39 @@ def _lora_expand_fused(z1, wb0, wb1, wb2, wb3, indices, y, add_inputs):
     return {"y": result}
 
 
-def _add_lora(y, x, a, b, indices, widths, offset, scale, add_inputs, use_fused=True):
-    result = y.clone()
+def _add_lora_shrink(x, weights, indices, scale, outputs=None):
     # Missing slot IDs never appear in _project's row groups.
     indices = indices[: x.size(0)]
-    for wa, wb, width in zip(a, b, widths, strict=True):
-        z = x.new_zeros((x.size(0), wa.size(-2)), dtype=torch.float32)
-        _project(x, wa, indices, z, scale=scale)
+    result = {}
+    for i, weight in enumerate(weights):
+        if outputs is None:
+            z = x.new_zeros((x.size(0), weight.size(-2)), dtype=torch.float32)
+        else:
+            z = outputs[i].clone()  # Preallocated buffers retain their initial values on inactive rows.
+        _project(x, weight, indices, z, scale=scale)
+        result[f"y{i}"] = z
+    return result
+
+
+def _add_lora_shrink_out(outputs, x, weights, indices, scale):
+    return _add_lora_shrink(x, weights, indices, scale, outputs)
+
+
+def _add_lora_expand(y, xs, weights, indices, widths, offset, add_inputs):
+    result = y.clone()
+    indices = indices[: y.size(0)]
+    for z, wb, width in zip(xs, weights, widths, strict=True):
         target = result.narrow(1, offset, width)
         if not add_inputs:
             target.zero_()
         _project(z, wb, indices, target, add=add_inputs)
         offset += width
     return {"y": result}
+
+
+def _add_lora(y, x, a, b, indices, widths, offset, scale, add_inputs, use_fused=True):
+    buffers = _add_lora_shrink(x, a, indices, scale)
+    return _add_lora_expand(y, buffers.values(), b, indices, widths, offset, add_inputs)
 
 
 def _add_lora_swiglu_quant(gate_up, delta=None, swiglu_limit=0.0):
@@ -128,6 +148,9 @@ _REFERENCES = {
     "add_lora_swiglu_quant": _add_lora_swiglu_quant,
     "combined_lora_idx_finalize": _combined_lora_idx_finalize,
     "add_lora": _add_lora,
+    "add_lora_shrink": _add_lora_shrink,
+    "add_lora_shrink.out": _add_lora_shrink_out,
+    "add_lora_expand": _add_lora_expand,
     "build_combined_lora_idx": _build_combined_lora_idx,
 }
 
