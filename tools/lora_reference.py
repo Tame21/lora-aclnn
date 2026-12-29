@@ -4,6 +4,19 @@
 import torch
 
 
+def token_slots(indices, seq_len, tokens):
+    """Expand per-sequence slots on CPU without allocating sum(seq_len) rows."""
+    if seq_len is None:
+        return indices[:tokens]
+    if seq_len.ndim != 1 or indices.shape != seq_len.shape:
+        raise ValueError("Expected matching one-dimensional indices and segment lengths")
+    # Upper bounds skip empty segments, including repeated prefix sums. Rows
+    # past the final segment select the extra disabled slot.
+    ends = seq_len.long().clamp(0, tokens).cumsum(0)
+    requests = torch.searchsorted(ends, torch.arange(tokens), right=True)
+    return torch.cat((indices, indices.new_tensor([-1])))[requests]
+
+
 def _project(x, weight, indices, out, *, scale=1.0, add=False):
     """Write valid rows in FP32, casting once after scaling or adding the base."""
     # Flatten optional singleton/expert axes. Process one adapter at a time to
@@ -35,6 +48,14 @@ def _bgmv_expand(x, weight, indices, y, slice_offset, slice_size):
     return {"y": result}
 
 
+def _sgmv_shrink(x, weight, indices, seq_len, y, scale):
+    return _bgmv_shrink(x, weight, token_slots(indices, seq_len, x.size(0)), y, scale)
+
+
+def _sgmv_expand(x, weight, indices, seq_len, y, slice_offset, slice_size):
+    return _bgmv_expand(x, weight, token_slots(indices, seq_len, x.size(0)), y, slice_offset, slice_size)
+
+
 def _lora_shrink_fused(x, wa0, wa1, wa2, wa3, indices, num_slices, scale):
     z1 = x.new_zeros((num_slices, x.size(0), wa0.size(-2)), dtype=torch.float32)
     for i, weight in enumerate((wa0, wa1, wa2, wa3)[:num_slices]):
@@ -54,9 +75,9 @@ def _lora_expand_fused(z1, wb0, wb1, wb2, wb3, indices, y, add_inputs):
     return {"y": result}
 
 
-def _add_lora_shrink(x, weights, indices, scale, outputs=None):
+def _add_lora_shrink(x, weights, indices, scale, seq_len=None, *, outputs=None):
     # Missing slot IDs never appear in _project's row groups.
-    indices = indices[: x.size(0)]
+    indices = token_slots(indices, seq_len, x.size(0))
     result = {}
     for i, weight in enumerate(weights):
         if outputs is None:
@@ -68,13 +89,13 @@ def _add_lora_shrink(x, weights, indices, scale, outputs=None):
     return result
 
 
-def _add_lora_shrink_out(outputs, x, weights, indices, scale):
-    return _add_lora_shrink(x, weights, indices, scale, outputs)
+def _add_lora_shrink_out(outputs, x, weights, indices, scale, seq_len=None):
+    return _add_lora_shrink(x, weights, indices, scale, seq_len, outputs=outputs)
 
 
-def _add_lora_expand(y, xs, weights, indices, widths, offset, add_inputs):
+def _add_lora_expand(y, xs, weights, indices, widths, offset, add_inputs, seq_len=None):
     result = y.clone()
-    indices = indices[: y.size(0)]
+    indices = token_slots(indices, seq_len, y.size(0))
     for z, wb, width in zip(xs, weights, widths, strict=True):
         target = result.narrow(1, offset, width)
         if not add_inputs:
@@ -84,7 +105,8 @@ def _add_lora_expand(y, xs, weights, indices, widths, offset, add_inputs):
     return {"y": result}
 
 
-def _add_lora(y, x, a, b, indices, widths, offset, scale, add_inputs, use_fused=True):
+def _add_lora(y, x, a, b, indices, widths, offset, scale, add_inputs, use_fused=True, seq_len=None):
+    indices = token_slots(indices, seq_len, x.size(0))
     buffers = _add_lora_shrink(x, a, indices, scale)
     return _add_lora_expand(y, buffers.values(), b, indices, widths, offset, add_inputs)
 
@@ -143,6 +165,8 @@ def _build_combined_lora_idx(dest, topk_ids, lora_indices, adapter_enabled, firs
 _REFERENCES = {
     "bgmv_shrink": _bgmv_shrink,
     "bgmv_expand": _bgmv_expand,
+    "sgmv_shrink": _sgmv_shrink,
+    "sgmv_expand": _sgmv_expand,
     "lora_shrink_fused": _lora_shrink_fused,
     "lora_expand_fused": _lora_expand_fused,
     "add_lora_swiglu_quant": _add_lora_swiglu_quant,

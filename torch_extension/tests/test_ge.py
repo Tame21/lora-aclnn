@@ -52,12 +52,20 @@ class TestLoraGeConverters(unittest.TestCase):
             self.assertFalse(ge_converters.register_lora_ge_converters())
         self.assertTrue(ge_converters.register_lora_ge_converters())
         self.assertTrue(ge_converters.register_lora_ge_converters())
-        self.assertEqual(len(self.converters), 6)
+        self.assertEqual(len(self.converters), 8)
 
     def test_converter_signatures_and_ports(self):
         self.assertTrue(ge_converters.register_lora_ge_converters())
         for name, op_type, ports, attrs, outputs in (
             ("bgmv_shrink", "BgmvShrink", "x weight indices y", {"scale": ("Float", 0.25)}, ["y"]),
+            ("sgmv_shrink", "SgmvShrink", "x weight indices seq_len y", {"scale": ("Float", -0.5)}, ["y"]),
+            (
+                "sgmv_expand",
+                "SgmvExpand",
+                "x weight indices seq_len y",
+                {"slice_offset": ("Int", 3), "slice_size": ("Int", 80)},
+                ["y"],
+            ),
             (
                 "bgmv_expand_",
                 "BgmvExpand",

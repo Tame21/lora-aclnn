@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Run from an environment with the CANN toolkit and torch extension installed.
 set -eo pipefail
-if [[ ! ${1:-0} =~ ^[0-9]+$ ]] || [[ $# -gt 1 && $2 != --composite ]]; then
-    echo "Usage: bash tools/run_a2.sh [logical-device-id] [--composite [options...]]" >&2
+if [[ ! ${1:-0} =~ ^[0-9]+$ ]] || [[ $# -gt 1 && $2 != --composite && $2 != --sgmv ]]; then
+    echo "Usage: bash tools/run_a2.sh [logical-device-id] [--composite|--sgmv [options...]]" >&2
     exit 2
 fi
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -16,8 +16,12 @@ fi
 source "$vendor/bin/set_env.bash"
 python3 tools/check_package.py "$vendor"
 
-if [[ ${2:-} == --composite ]]; then
-    python3 -m tools.run_composites --device "$device" "${@:3}"
+if [[ ${2:-} == --sgmv || ${2:-} == --composite ]]; then
+    selection=()
+    if [[ $2 == --sgmv ]]; then
+        selection=(--op sgmv_shrink sgmv_expand)
+    fi
+    python3 -m tools.run_composites --device "$device" "${selection[@]}" "${@:3}"
     exit $?
 fi
 

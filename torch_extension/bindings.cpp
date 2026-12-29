@@ -42,6 +42,55 @@ void bgmv_expand_(const Tensor &x, const Tensor &weight, const Tensor &indices, 
     }
 }
 
+void check_segments(const Tensor &indices, const Tensor &seq_len)
+{
+    TORCH_CHECK(indices.dim() == 1 && seq_len.dim() == 1 && indices.numel() == seq_len.numel() &&
+                    indices.numel() <= UINT32_MAX, "Expected one LoRA index per sequence length");
+}
+
+void check_sgmv_inputs(const Tensor &x, const Tensor &weight, const Tensor &indices, const Tensor &seq_len,
+                       const Tensor &y)
+{
+    check_inputs(x, {weight, indices, seq_len, y});
+    check_segments(indices, seq_len);
+    TORCH_CHECK(indices.scalar_type() == at::kLong && seq_len.scalar_type() == at::kLong,
+                "SGMV indices and seq_len must be int64");
+    TORCH_CHECK(x.dim() == 2 && y.dim() == 2 && x.size(0) == y.size(0) &&
+                    (weight.dim() == 3 || (weight.dim() == 4 && weight.size(1) == 1)) &&
+                    weight.size(0) > 0 && weight.size(-1) == x.size(1) &&
+                    (weight.scalar_type() == at::kHalf || weight.scalar_type() == at::kBFloat16),
+                "Expected SGMV matrices x[T,K], y[T,H] and fp16/bf16 weights [slots, (1,) N, K]");
+}
+
+void sgmv_shrink(const Tensor &x, const Tensor &weight, const Tensor &indices, const Tensor &seq_len,
+                 Tensor y, double scale)
+{
+    check_sgmv_inputs(x, weight, indices, seq_len, y);
+    const auto rank = weight.size(-2);
+    TORCH_CHECK(x.scalar_type() == weight.scalar_type() && y.scalar_type() == at::kFloat &&
+                    rank == y.size(1) && rank > 0 && rank <= 64 && rank < x.size(1),
+                "Expected SGMV shrink x[T,H], A[slots, (1,) R, H] and fp32 y[T,R] with 1 <= R <= 64 and R < H");
+    if (x.size(0) != 0 && seq_len.numel() != 0) {
+        const c10::DeviceGuard guard(x.device());
+        EXEC_NPU_CMD_EXT(aclnnSgmvShrink, x, weight, indices, seq_len, y, scale);
+    }
+}
+
+void sgmv_expand(const Tensor &x, const Tensor &weight, const Tensor &indices, const Tensor &seq_len,
+                 Tensor y, int64_t slice_offset, int64_t slice_size)
+{
+    check_sgmv_inputs(x, weight, indices, seq_len, y);
+    const auto rank = x.size(1);
+    TORCH_CHECK(x.scalar_type() == at::kFloat && y.scalar_type() == weight.scalar_type() &&
+                    rank > 0 && 64 % rank == 0 && rank <= slice_size && weight.size(-2) == slice_size &&
+                    slice_offset >= 0 && slice_offset <= y.size(1) - slice_size,
+                "Expected SGMV expand fp32 x[T,R], B[slots, (1,) W, R] and a valid slice with R dividing 64");
+    if (x.size(0) != 0 && seq_len.numel() != 0) {
+        const c10::DeviceGuard guard(x.device());
+        EXEC_NPU_CMD_EXT(aclnnSgmvExpand, x, weight, indices, seq_len, y, slice_offset, slice_size);
+    }
+}
+
 Tensor lora_shrink_fused(const Tensor &x, const Tensor &wa0, const Tensor &wa1, const Tensor &wa2,
                          const Tensor &wa3, const Tensor &indices, int64_t num_slices, double scale)
 {
@@ -113,13 +162,26 @@ bool is_index(const Tensor &t)
     return t.scalar_type() == at::kInt || t.scalar_type() == at::kLong;
 }
 
-Tensor token_indices(const Tensor &indices, const Tensor &matrix)
+struct Routing {
+    Tensor indices;
+    c10::optional<Tensor> seq_len;
+};
+
+Routing prepare_routing(const Tensor &indices, const Tensor &matrix, const c10::optional<Tensor> &seq_len)
 {
     TORCH_CHECK(indices.device() == matrix.device() && indices.dim() == 1 && is_index(indices),
                 "Expected 1D int32 or int64 LoRA indices on the same NPU");
+    if (seq_len.has_value()) {
+        // Keep one index per sequence, including zero-length segments. Lengths
+        // and indices may change between graph replays without host reads.
+        check_segments(indices, *seq_len);
+        TORCH_CHECK(seq_len->device() == matrix.device() && is_index(*seq_len),
+                    "Expected int32 or int64 sequence lengths on the same NPU");
+        return {indices.to(at::kLong).contiguous(), seq_len->to(at::kLong).contiguous()};
+    }
     const auto rows = matrix.size(0);
     auto idx = (indices.numel() > rows ? indices.narrow(0, 0, rows) : indices).to(at::kLong).contiguous();
-    return idx.numel() < rows ? at::constant_pad_nd(idx, {0, rows - idx.numel()}, -1) : idx;
+    return {idx.numel() < rows ? at::constant_pad_nd(idx, {0, rows - idx.numel()}, -1) : idx, c10::nullopt};
 }
 
 void check_matrix(const Tensor &x)
@@ -151,34 +213,45 @@ int64_t check_output(const Tensor &y, at::IntArrayRef widths, int64_t offset)
     return end - offset;
 }
 
-void run_shrink_out(at::TensorList outputs, const Tensor &x, at::TensorList weights, const Tensor &idx,
+void run_shrink_out(at::TensorList outputs, const Tensor &x, at::TensorList weights, const Routing &routing,
                     double scale)
 {
     for (size_t i = 0; i < weights.size(); ++i) {
-        bgmv_shrink(x, weights[i].contiguous(), idx, outputs[i], scale);
+        const auto w = weights[i].contiguous();
+        if (routing.seq_len.has_value()) {
+            sgmv_shrink(x, w, routing.indices, *routing.seq_len, outputs[i], scale);
+        } else {
+            bgmv_shrink(x, w, routing.indices, outputs[i], scale);
+        }
     }
 }
 
-std::vector<Tensor> run_shrink(const Tensor &x, at::TensorList weights, const Tensor &idx, double scale)
+std::vector<Tensor> run_shrink(const Tensor &x, at::TensorList weights, const Routing &routing, double scale)
 {
     std::vector<Tensor> outputs;
     outputs.reserve(weights.size());
     for (const auto &w : weights) {
-        // BGMV skips inactive rows. Each returned tensor must own its storage.
+        // Both projection kernels skip inactive rows. Each output owns its storage.
         outputs.push_back(at::zeros({x.size(0), w.size(-2)}, x.options().dtype(at::kFloat)));
     }
-    run_shrink_out(outputs, x, weights, idx, scale);
+    run_shrink_out(outputs, x, weights, routing, scale);
     return outputs;
 }
 
-void run_expand(Tensor y, at::TensorList xs, at::TensorList weights, const Tensor &idx,
+void run_expand(Tensor y, at::TensorList xs, at::TensorList weights, const Routing &routing,
                 at::IntArrayRef widths, int64_t offset, int64_t total_width, bool add_inputs)
 {
     if (!add_inputs) {
         y.narrow(1, offset, total_width).zero_();
     }
     for (size_t i = 0; i < weights.size(); ++i) {
-        bgmv_expand_(xs[i].contiguous(), weights[i].contiguous(), idx, y, offset, widths[i]);
+        const auto x = xs[i].contiguous();
+        const auto w = weights[i].contiguous();
+        if (routing.seq_len.has_value()) {
+            sgmv_expand(x, w, routing.indices, *routing.seq_len, y, offset, widths[i]);
+        } else {
+            bgmv_expand_(x, w, routing.indices, y, offset, widths[i]);
+        }
         offset += widths[i];
     }
 }
@@ -195,15 +268,16 @@ void check_shrink(const Tensor &x, at::TensorList weights)
     }
 }
 
-std::vector<Tensor> add_lora_shrink(const Tensor &x, at::TensorList weights, const Tensor &indices, double scale)
+std::vector<Tensor> add_lora_shrink(const Tensor &x, at::TensorList weights, const Tensor &indices, double scale,
+                                    const c10::optional<Tensor> &seq_len)
 {
     check_shrink(x, weights);
     const c10::DeviceGuard guard(x.device());
-    return run_shrink(x.contiguous(), weights, token_indices(indices, x), scale);
+    return run_shrink(x.contiguous(), weights, prepare_routing(indices, x, seq_len), scale);
 }
 
 void add_lora_shrink_out(at::TensorList outputs, const Tensor &x, at::TensorList weights,
-                         const Tensor &indices, double scale)
+                         const Tensor &indices, double scale, const c10::optional<Tensor> &seq_len)
 {
     check_shrink(x, weights);
     TORCH_CHECK(outputs.size() == weights.size(), "Expected one output per LoRA A weight");
@@ -215,11 +289,11 @@ void add_lora_shrink_out(at::TensorList outputs, const Tensor &x, at::TensorList
     }
     const c10::DeviceGuard guard(x.device());
     // The preallocated API preserves caller-provided values for inactive rows.
-    run_shrink_out(outputs, x.contiguous(), weights, token_indices(indices, x), scale);
+    run_shrink_out(outputs, x.contiguous(), weights, prepare_routing(indices, x, seq_len), scale);
 }
 
 void add_lora_expand(Tensor y, at::TensorList xs, at::TensorList weights, const Tensor &indices,
-                     at::IntArrayRef widths, int64_t offset, bool add_inputs)
+                     at::IntArrayRef widths, int64_t offset, bool add_inputs, const c10::optional<Tensor> &seq_len)
 {
     TORCH_CHECK(xs.size() == weights.size() && widths.size() == weights.size(),
                 "Expected matching inputs, weights and slice counts");
@@ -238,7 +312,7 @@ void add_lora_expand(Tensor y, at::TensorList xs, at::TensorList weights, const 
         return;
     }
     const c10::DeviceGuard guard(y.device());
-    run_expand(y, xs, weights, token_indices(indices, y), widths, offset, total_width, add_inputs);
+    run_expand(y, xs, weights, prepare_routing(indices, y, seq_len), widths, offset, total_width, add_inputs);
 }
 
 std::array<Tensor, 4> four_weights(at::TensorList weights)
@@ -251,7 +325,8 @@ std::array<Tensor, 4> four_weights(at::TensorList weights)
 }
 
 void add_lora(Tensor y, const Tensor &x, at::TensorList a, at::TensorList b, const Tensor &indices,
-              at::IntArrayRef widths, int64_t offset, double scale, bool add_inputs, bool use_fused)
+              at::IntArrayRef widths, int64_t offset, double scale, bool add_inputs, bool use_fused,
+              const c10::optional<Tensor> &seq_len)
 {
     TORCH_CHECK(a.size() == b.size() && a.size() == widths.size(), "Expected matching A, B and slice counts");
     check_matrix(x);
@@ -262,9 +337,10 @@ void add_lora(Tensor y, const Tensor &x, at::TensorList a, at::TensorList b, con
         return;
     }
     const auto rank = a[0].size(-2);
-    bool fused = use_fused && a.size() <= 4 && offset == 0 && x.size(1) % 16 == 0 && y.size(1) % 16 == 0 &&
+    bool fused = !seq_len.has_value() && use_fused && a.size() <= 4 && offset == 0 &&
+                 x.size(1) % 16 == 0 && y.size(1) % 16 == 0 &&
                  (rank == 8 || rank == 16 || rank == 32 || rank == 64);
-    bool bgmv = rank > 0 && 64 % rank == 0 && rank < x.size(1) &&
+    bool gemv = rank > 0 && 64 % rank == 0 && rank < x.size(1) &&
                 x.size(1) <= INT32_MAX && y.size(1) <= INT32_MAX;
     for (size_t i = 0; i < a.size(); ++i) {
         check_weight(a[i], x);
@@ -274,23 +350,23 @@ void add_lora(Tensor y, const Tensor &x, at::TensorList a, at::TensorList b, con
                         b[i].size(-2) == widths[i] && b[i].size(-1) == rank,
                     "Incompatible A and B weights or output width for slice ", i);
         fused &= widths[i] % 16 == 0;
-        bgmv &= rank <= widths[i];
+        gemv &= rank <= widths[i];
     }
-    TORCH_CHECK(fused || bgmv, "BGMV requires rank dividing 64, rank < input width and rank <= each slice");
+    TORCH_CHECK(fused || gemv, "BGMV/SGMV requires rank dividing 64, rank < input width and rank <= each slice");
     const c10::DeviceGuard guard(y.device());
-    const auto idx = token_indices(indices, x);
+    const auto routing = prepare_routing(indices, x, seq_len);
     if (fused) {
         const auto wa = four_weights(a);
         const auto wb = four_weights(b);
-        const auto z = lora_shrink_fused(x.contiguous(), wa[0], wa[1], wa[2], wa[3], idx, a.size(), scale);
-        lora_expand_fused(z, wb[0], wb[1], wb[2], wb[3], idx, y, add_inputs);
+        const auto z = lora_shrink_fused(x.contiguous(), wa[0], wa[1], wa[2], wa[3], routing.indices, a.size(), scale);
+        lora_expand_fused(z, wb[0], wb[1], wb[2], wb[3], routing.indices, y, add_inputs);
     } else {
         // All ranks match here. Clear the entire private workspace in one launch.
         const auto buffers = at::zeros({static_cast<int64_t>(a.size()), x.size(0), rank},
                                        x.options().dtype(at::kFloat));
         const auto xs = buffers.unbind(0);
-        run_shrink_out(xs, x.contiguous(), a, idx, scale);
-        run_expand(y, xs, b, idx, widths, offset, total_width, add_inputs);
+        run_shrink_out(xs, x.contiguous(), a, routing, scale);
+        run_expand(y, xs, b, routing, widths, offset, total_width, add_inputs);
     }
 }
 
@@ -328,6 +404,8 @@ TORCH_LIBRARY_IMPL(lora_aclnn, PrivateUse1, m)
 {
     m.impl("bgmv_shrink", &bgmv_shrink);
     m.impl("bgmv_expand_", &bgmv_expand_);
+    m.impl("sgmv_shrink", &sgmv_shrink);
+    m.impl("sgmv_expand", &sgmv_expand);
     m.impl("lora_shrink_fused", &lora_shrink_fused);
     m.impl("lora_expand_fused", &lora_expand_fused);
     m.impl("combined_lora_idx_finalize", &combined_lora_idx_finalize);

@@ -54,3 +54,27 @@ def test_token_padding_and_clipping():
     indices = torch.tensor([1, 0, -1], dtype=torch.int32)
     assert graph_ops.token_indices(indices, 5).tolist() == [1, 0, -1, -1, -1]
     assert graph_ops.token_indices(indices, 1).tolist() == [1]
+
+
+def test_segmented_projection_meta():
+    captured = []
+
+    def backend(gm, inputs):
+        captured.append(gm)
+        return gm.forward
+
+    def pipeline(x, a, b, slots, lengths):
+        z = x.new_zeros((x.shape[0], a.shape[-2]), dtype=torch.float32)
+        y = x.new_zeros((x.shape[0], 32))
+        graph_ops.sgmv_shrink(x, a, slots, lengths, z, 0.25)
+        return graph_ops.sgmv_expand(z, b, slots, lengths, y, 3, 16)
+
+    x = torch.empty((12, 32), device="meta", dtype=torch.float16)
+    a, b = x.new_empty((2, 8, 32)), x.new_empty((2, 16, 8))
+    slots = x.new_empty((3,), dtype=torch.int64)
+    compiled = torch.compile(pipeline, backend=backend, fullgraph=True, dynamic=False)
+    y = compiled(x, a, b, slots, slots.clone())
+    assert y.shape == (12, 32) and y.dtype == x.dtype
+    assert len(captured) == 1
+    names = [str(n.target) for n in captured[0].graph.nodes if str(n.target).startswith("lora_aclnn.")]
+    assert names == ["lora_aclnn.sgmv_shrink", "lora_aclnn.sgmv_expand"]

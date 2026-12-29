@@ -12,7 +12,7 @@ if not (plugin / "op_plugin/include/npu_cpp_extension.h").is_file():
 
 setup(
     name="lora-aclnn",
-    version="0.2.0",
+    version="0.3.0",
     packages=["lora_aclnn"],
     ext_modules=[
         NpuExtension(

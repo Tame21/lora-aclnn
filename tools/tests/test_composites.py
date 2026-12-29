@@ -16,6 +16,8 @@ from tools.lora_cases import (
     ADD_SHRINK_OUT,
     BUILD_INDEX,
     COMPOSITE_OPS,
+    SGMV_EXPAND,
+    SGMV_OPS,
     accuracy_cases,
     benchmark_cases,
 )
@@ -41,6 +43,8 @@ def cpu_graph(monkeypatch):
                 values = reference(name, args)
                 if name in (ADD_LORA, ADD_EXPAND):
                     args[0].copy_(values["y"])
+                elif name in SGMV_OPS:
+                    args[4].copy_(values["y"])
                 elif name == ADD_SHRINK_OUT:
                     for dst, src in zip(args[0], values.values(), strict=True):
                         dst.copy_(src)
@@ -75,10 +79,11 @@ def cpu_graph(monkeypatch):
 
 
 @torch.inference_mode()
-def test_all_composites_replay_and_time(cpu_graph, monkeypatch):
+def test_composites_and_sgmv_replay_and_time(cpu_graph, monkeypatch):
     opts = SimpleNamespace(seed=42, warmup=2, iters=3, repeats=2)
-    cases = [c for c in accuracy_cases(("fp16", "bf16"), True) if c.op in COMPOSITE_OPS]
-    assert {c.op for c in cases} == set(COMPOSITE_OPS)
+    tested = set(COMPOSITE_OPS) | set(SGMV_OPS)
+    cases = [c for c in accuracy_cases(("fp16", "bf16"), True) if c.op in tested]
+    assert {c.op for c in cases} == tested
     for case in cases:
         result = lora_runner._run_case(case, "graph", opts, "cpu", False)
         assert result["passed"], (case.name, result)
@@ -88,7 +93,7 @@ def test_all_composites_replay_and_time(cpu_graph, monkeypatch):
     assert cpu_graph.replays == 4 * len(cases)
 
     def measure(run, reset, **kwargs):
-        assert (reset is not None) == (case.op in (ADD_EXPAND, ADD_LORA))
+        assert (reset is not None) == (case.op in (ADD_EXPAND, ADD_LORA, SGMV_EXPAND))
         if reset:
             reset()
         run()
@@ -96,7 +101,7 @@ def test_all_composites_replay_and_time(cpu_graph, monkeypatch):
 
     monkeypatch.setattr(lora_runner, "measure", measure)
     for case in benchmark_cases(("bf16",), [8], 16, 128, 2, 4, 64, 2):
-        if case.op in COMPOSITE_OPS:
+        if case.op in tested:
             for mode in ("eager", "graph"):
                 result = lora_runner._run_case(case, mode, opts, "cpu", True)
                 assert result["passed"] and result["timing"]["median_us"] == 2
@@ -127,6 +132,11 @@ def test_script_plan_and_summary(tmp_path, monkeypatch, capsys):
     plan = capsys.readouterr().out.splitlines()
     assert len(plan) == 4 and all("--device 2" in line and "--op add_lora_shrink.out" in line for line in plan)
     assert not list(tmp_path.iterdir())
+
+    monkeypatch.setattr(sys, "argv", ["run", "--op", *SGMV_OPS, "--list"])
+    assert run_composites.main() == 0
+    plan = capsys.readouterr().out.splitlines()
+    assert len(plan) == 4 and all("--op sgmv_shrink sgmv_expand" in line for line in plan)
 
     def stage(name, args, directory):
         return {"passed": name != "npugraph_ex", "log": name + ".log", "completed": 1, "planned": 1}

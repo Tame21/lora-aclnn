@@ -27,6 +27,8 @@ from .lora_cases import (
     MUTABLE,
     OPS,
     QUANT,
+    SGMV_EXPAND,
+    SGMV_OPS,
     SINGLE_OPS,
     SLOT_INPUT,
     make_inputs,
@@ -44,7 +46,7 @@ COMPILED_MODES = ("npugraph_ex", "ge")
 def common_args(parser, dtype, mode, *, allow_compile=False):
     parser.add_argument("--device", type=int, default=0, help="Logical NPU device index")
     parser.add_argument("--dtype", choices=("fp16", "bf16", "both"), default=dtype)
-    parser.add_argument("--op", nargs="+", choices=OPS, help="Operator(s) to run (default: six individual ACLNN ops)")
+    parser.add_argument("--op", nargs="+", choices=OPS, help="Operator(s) to run (default: individual ACLNN ops)")
     modes = ("eager", "graph", "both") + (COMPILED_MODES if allow_compile else ())
     parser.add_argument("--mode", choices=modes, default=mode, help="graph = ACL Graph, both = eager + ACL Graph")
     parser.add_argument("--seed", type=int, default=2026)
@@ -127,7 +129,7 @@ class Invocation:
         self.args = tuple(to_device(v) for v in args)
         self.graph = None
         self.reset = None
-        if case.op == EXPAND or (case.op in (FUSED_B, ADD_LORA, ADD_EXPAND) and case.add):
+        if case.op in (EXPAND, SGMV_EXPAND) or (case.op in (FUSED_B, ADD_LORA, ADD_EXPAND) and case.add):
             dst = self.args[MUTABLE[case.op]]
             base = dst.clone()
             self.reset = lambda: dst.copy_(base)
@@ -216,12 +218,15 @@ def _replay_inputs(case, args):
     else:
         pos = SLOT_INPUT[case.op]
         slots = args[pos]
-        activation = 0 if case.op == ADD_SHRINK else 1
+        activation = 0 if case.op == ADD_SHRINK or case.op in SGMV_OPS else 1
         x = args[activation]
         changed = {
             pos: (slots + 1) % case.slots,
             activation: [-v for v in x] if isinstance(x, list) else -x,
         }
+        if case.seq_len_input is not None:
+            lengths = args[case.seq_len_input]
+            changed[case.seq_len_input] = lengths.roll(1) if lengths.numel() > 1 else lengths + 1
         disabled = {pos: torch.full_like(slots, -1)}
     positions = set(changed)
     if case.op in MUTABLE:
@@ -229,7 +234,10 @@ def _replay_inputs(case, args):
         # not the results left by the preceding replay.
         positions.add(MUTABLE[case.op])
     for name, updates in (("initial", {}), ("changed", changed), ("disabled", disabled), ("restored", {})):
-        yield name, tuple(updates.get(i, arg) for i, arg in enumerate(args)), positions
+        current = list(args)
+        for i, value in updates.items():
+            current[i] = value
+        yield name, tuple(current), positions
 
 
 def _check_replays(case, args, device, call):
@@ -268,7 +276,7 @@ def _run_case(case, mode, opts, device, benchmark):
         call.capture()
     elif mode in COMPILED_MODES:
         call.compile(mode)
-    if not benchmark and mode != "eager" and case.op in COMPOSITE_OPS:
+    if not benchmark and mode != "eager" and (case.op in COMPOSITE_OPS or case.op in SGMV_OPS):
         result = _check_replays(case, args, device, call)
     else:
         expected = reference(case.op, args)

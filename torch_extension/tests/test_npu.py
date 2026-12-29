@@ -197,6 +197,67 @@ def test_composite_boundaries():
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @torch.inference_mode()
+def test_sgmv_projection_replay(dtype):
+    # Sequences span several AIVs. Change boundaries without replacing either
+    # captured metadata tensor. The final sequence may end before or after T.
+    rows = 129
+    x = torch.full((rows, 32), 1 / 32, dtype=dtype, device="npu")
+    a = x.new_ones((2, 1, 8, 32))
+    a[1].fill_(2)
+    b = x.new_full((2, 16, 8), 1 / 8)
+    slots = torch.tensor([0, -1, 1, 2, 0], device="npu", dtype=torch.long)
+    lengths = slots.new_tensor([33, 0, 65, 5, 17])
+
+    def project():
+        z = x.new_full((rows, 8), 9, dtype=torch.float32)
+        y = x.new_full((rows, 32), 7)
+        combined = y.clone()
+        graph_ops.sgmv_shrink(x, a, slots, lengths, z, 0.5)
+        result = graph_ops.sgmv_expand(z, b, slots, lengths, y, 0, 16)
+        assert result is y
+        graph_ops.add_lora(combined, x, [a], [b], slots.int(), [16], 0, 0.5, True, seq_len=lengths.int())
+        return z, y, combined
+
+    def check(outputs):
+        z, y, combined = outputs
+        ids = slots.cpu().repeat_interleave(lengths.cpu().clamp_min(0))[:rows]
+        ids = torch.nn.functional.pad(ids, (0, rows - ids.numel()), value=-1)
+        delta = (ids == 0).float() * 0.5 + (ids == 1).float()
+        expected = torch.full((rows, 32), 7, dtype=dtype)
+        expected[:, :16] += delta[:, None]
+        shrink = delta.masked_fill(delta == 0, 9)
+        torch.testing.assert_close(z.cpu(), shrink[:, None].expand(rows, 8), atol=0, rtol=0)
+        for result in (y, combined):
+            torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+
+    check(project())
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        outputs = project()
+    for ids, counts in (
+        ([1, 0, -1, 1, 0], [0, 1, 3, 109, 40]),
+        ([1, 0, -1, 1, 0], [0, 0, 0, 0, 0]),
+        ([0, -1, 1, 2, 0], [33, 0, 65, 5, 17]),
+    ):
+        slots.copy_(slots.new_tensor(ids))
+        lengths.copy_(lengths.new_tensor(counts))
+        graph.replay()
+        check(outputs)
+
+    # Reject mismatched metadata before any in-place overwrite.
+    y = x.new_full((rows, 32), 7)
+    with pytest.raises(RuntimeError, match="one LoRA index"):
+        graph_ops.add_lora(y, x, [a], [b], slots, [16], 0, 1.0, False, seq_len=lengths[:-1])
+    torch.testing.assert_close(y.cpu(), torch.full((rows, 32), 7, dtype=dtype))
+    graph_ops.add_lora(y, x, [a], [b], slots[:0], [16], 0, 1.0, False, seq_len=lengths[:0])
+    expected = torch.full((rows, 32), 7, dtype=dtype)
+    expected[:, :16].zero_()
+    torch.testing.assert_close(y.cpu(), expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
 def test_shrink_fused_active_row_before_inactive(dtype):
     # Multiple rows per AIV. Each active row must survive the following zero store.
     x = torch.ones((128, 16), device="npu", dtype=dtype)

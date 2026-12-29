@@ -18,6 +18,7 @@ from tools.lora_cases import (
     INDEX,
     OPS,
     QUANT,
+    SINGLE_OPS,
     Case,
     accuracy_cases,
     make_inputs,
@@ -34,12 +35,12 @@ def test_suite_names_and_coverage():
     assert {c.add for c in cases if c.op == FUSED_B} == {False, True}
 
 
-@pytest.mark.parametrize("cli, count", [(accuracy, 20), (benchmark, 18)])
+@pytest.mark.parametrize("cli, count", [(accuracy, 24), (benchmark, 24)])
 def test_composites_are_opt_in(cli, count, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["test", "--list"])
     assert cli.main() == 0
     default = capsys.readouterr().out.splitlines()
-    assert len(default) == count and not any(name.startswith((ADD_LORA + "-", BUILD_INDEX)) for name in default)
+    assert len(default) == count and {name.split("-")[0] for name in default} == set(SINGLE_OPS)
     monkeypatch.setattr(sys, "argv", ["test", "--list", "--op", ADD_LORA, BUILD_INDEX])
     assert cli.main() == 0
     names = capsys.readouterr().out.splitlines()

@@ -8,6 +8,11 @@ _lib.define("bgmv_shrink(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y, 
 _lib.define(
     "bgmv_expand_(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y, int slice_offset, int slice_size) -> ()"
 )
+_lib.define("sgmv_shrink(Tensor x, Tensor weight, Tensor indices, Tensor seq_len, Tensor(a!) y, float scale) -> ()")
+_lib.define(
+    "sgmv_expand(Tensor x, Tensor weight, Tensor indices, Tensor seq_len, Tensor(a!) y, "
+    "int slice_offset, int slice_size) -> ()"
+)
 _lib.define(
     "lora_shrink_fused(Tensor x, Tensor wa0, Tensor wa1, Tensor wa2, Tensor wa3, Tensor indices, "
     "int num_slices, float scale) -> Tensor"
@@ -28,13 +33,18 @@ _lib.define(
 # A composite has one dispatcher entry even when it schedules multiple kernels.
 _lib.define(
     "add_lora(Tensor(a!) y, Tensor x, Tensor[] a, Tensor[] b, Tensor indices, int[] widths, "
-    "int offset, float scale, bool add_inputs, bool use_fused=True) -> ()"
+    "int offset, float scale, bool add_inputs, bool use_fused=True, Tensor? seq_len=None) -> ()"
 )
-_lib.define("add_lora_shrink(Tensor x, Tensor[] weights, Tensor indices, float scale) -> Tensor[]")
-_lib.define("add_lora_shrink.out(Tensor(a!)[] outputs, Tensor x, Tensor[] weights, Tensor indices, float scale) -> ()")
+_lib.define(
+    "add_lora_shrink(Tensor x, Tensor[] weights, Tensor indices, float scale, Tensor? seq_len=None) -> Tensor[]"
+)
+_lib.define(
+    "add_lora_shrink.out(Tensor(a!)[] outputs, Tensor x, Tensor[] weights, Tensor indices, "
+    "float scale, Tensor? seq_len=None) -> ()"
+)
 _lib.define(
     "add_lora_expand(Tensor(a!) y, Tensor[] xs, Tensor[] weights, Tensor indices, int[] widths, "
-    "int offset, bool add_inputs) -> ()"
+    "int offset, bool add_inputs, Tensor? seq_len=None) -> ()"
 )
 _lib.define(
     "build_combined_lora_idx(Tensor dest, Tensor topk_ids, Tensor lora_indices, Tensor adapter_enabled, "
@@ -43,7 +53,7 @@ _lib.define(
 
 
 @torch.library.register_fake("lora_aclnn::add_lora_shrink")
-def _slice_outputs(x, weights, indices, scale):
+def _slice_outputs(x, weights, indices, scale, seq_len=None):
     return [x.new_empty((x.shape[0], w.shape[-2]), dtype=torch.float32) for w in weights]
 
 
@@ -57,6 +67,8 @@ def _combined_indices(dest, topk_ids, lora_indices, adapter_enabled, first_exper
 @torch.library.register_fake("lora_aclnn::add_lora_expand")
 @torch.library.register_fake("lora_aclnn::bgmv_shrink")
 @torch.library.register_fake("lora_aclnn::bgmv_expand_")
+@torch.library.register_fake("lora_aclnn::sgmv_shrink")
+@torch.library.register_fake("lora_aclnn::sgmv_expand")
 @torch.library.register_fake("lora_aclnn::lora_expand_fused")
 def _inplace(*args, **kwargs):
     return None

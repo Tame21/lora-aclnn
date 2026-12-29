@@ -10,10 +10,12 @@ from .lora_cases import (
     FUSED_A,
     INDEX,
     QUANT,
+    SGMV_SHRINK,
     SHRINK,
     SLOT_INPUT,
     Case,
 )
+from .lora_reference import token_slots
 
 # Absolute and relative tolerances after rounding the CPU result to the output dtype.
 TOLERANCES = {torch.float32: (1e-4, 1e-4), torch.float16: (2e-3, 2e-3), torch.bfloat16: (1e-2, 1e-2)}
@@ -26,13 +28,14 @@ def _exact_mask(case, args, key, expected):
     if case.op == QUANT:
         zero = expected["scale"] == 0
         return zero if key == "scale" else zero[:, None]
-    slots = args[SLOT_INPUT[case.op]][: case.tokens]
+    lengths = args[case.seq_len_input] if case.seq_len_input is not None else None
+    slots = token_slots(args[SLOT_INPUT[case.op]], lengths, case.tokens)
     if slots.numel() < case.tokens:
         slots = torch.nn.functional.pad(slots, (0, case.tokens - slots.numel()), value=-1)
     inactive = (slots < 0) | (slots >= case.slots)
     if case.op == FUSED_A:
         return inactive[None, :, None]
-    if case.op in (SHRINK, ADD_SHRINK, ADD_SHRINK_OUT):
+    if case.op in (SHRINK, SGMV_SHRINK, ADD_SHRINK, ADD_SHRINK_OUT):
         return inactive[:, None]
     columns = torch.arange(expected[key].size(1))
     return inactive[:, None] | (columns < case.offset) | (columns >= case.offset + sum(case.widths))

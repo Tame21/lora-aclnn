@@ -13,7 +13,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.lora_cases import COMPOSITE_OPS
+from tools.lora_cases import COMPOSITE_OPS, SGMV_OPS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,7 +65,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0, help="Logical NPU device ID")
     parser.add_argument("--dtype", choices=("fp16", "bf16", "both"), default="both")
-    parser.add_argument("--op", nargs="+", choices=COMPOSITE_OPS, default=COMPOSITE_OPS)
+    parser.add_argument("--op", nargs="+", choices=(*COMPOSITE_OPS, *SGMV_OPS), default=COMPOSITE_OPS)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--quick", action="store_true", help="Smoke accuracy and shortened timing at 16 tokens")
     parser.add_argument(
@@ -89,7 +89,8 @@ def main():
         return 0
 
     opts.output_dir.mkdir(parents=True, exist_ok=True)
-    prefix = f"composite-{datetime.now():%Y%m%d-%H%M%S}-"
+    kind = "sgmv" if set(opts.op).issubset(SGMV_OPS) else "composite"
+    prefix = f"{kind}-{datetime.now():%Y%m%d-%H%M%S}-"
     directory = Path(tempfile.mkdtemp(prefix=prefix, dir=opts.output_dir)).resolve()
     print(f"Reports: {directory}", flush=True)
     results = {}

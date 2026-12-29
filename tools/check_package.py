@@ -9,6 +9,8 @@ from pathlib import Path
 OPS = (
     "bgmv_shrink",
     "bgmv_expand",
+    "sgmv_shrink",
+    "sgmv_expand",
     "lora_shrink_fused",
     "lora_expand_fused",
     "add_lora_swiglu_quant",

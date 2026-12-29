@@ -17,6 +17,8 @@ from tools.lora_cases import (
     FUSED_A,
     FUSED_B,
     QUANT,
+    SGMV_EXPAND,
+    SGMV_SHRINK,
     SHRINK,
     benchmark_cases,
 )
@@ -46,10 +48,14 @@ def main():
     selected = set(opts.op)
     if opts.warmup < 0:
         parser.error("--warmup must be nonnegative")
-    if selected & {SHRINK, ADD_LORA, ADD_SHRINK, ADD_SHRINK_OUT} and (opts.rank > 64 or opts.rank >= opts.hidden):
-        parser.error("BGMV shrink requires rank <= 64 and rank < hidden")
-    if selected & {EXPAND, ADD_EXPAND} and (opts.rank not in (1, 2, 4, 8, 16, 32, 64) or opts.rank > opts.hidden):
-        parser.error("BGMV expand requires a power-of-two rank <= 64 and rank <= hidden")
+    if selected & {SHRINK, SGMV_SHRINK, ADD_LORA, ADD_SHRINK, ADD_SHRINK_OUT} and (
+        opts.rank > 64 or opts.rank >= opts.hidden
+    ):
+        parser.error("BGMV/SGMV shrink requires rank <= 64 and rank < hidden")
+    if selected & {EXPAND, SGMV_EXPAND, ADD_EXPAND} and (
+        opts.rank not in (1, 2, 4, 8, 16, 32, 64) or opts.rank > opts.hidden
+    ):
+        parser.error("BGMV/SGMV expand requires a power-of-two rank <= 64 and rank <= hidden")
     if selected & {FUSED_A, FUSED_B, ADD_LORA} and (opts.rank not in (8, 16, 32, 64) or opts.hidden % 16):
         parser.error("Fused projections require rank 8, 16, 32 or 64 and hidden divisible by 16")
     if QUANT in selected and (opts.quant_width > 4096 or opts.quant_width % 64):

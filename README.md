@@ -1,8 +1,10 @@
 # LoRA ACLNN for Ascend 910B
 
-面向昇腾 910B 的六个 Ascend C 自定义算子，支持 LoRA 投影、MoE 路由索引及 SwiGLU 逐行量化。使用 CANN 原生工具链生成独立的 `.run` 算子包。构建算子包和运行 [C++ 样例](examples/README.md) 无需安装 vLLM 或 PyTorch。
+面向昇腾 910B 的八个 Ascend C 自定义算子，支持按 token 或按序列的 LoRA 投影、MoE 路由索引及 SwiGLU 逐行量化。使用 CANN 原生工具链生成独立的 `.run` 算子包。构建算子包和运行 [C++ 样例](examples/README.md) 无需安装 vLLM 或 PyTorch。
 
-[可选 PyTorch 扩展](torch_extension/README.md) 提供 C++ 组合入口。一次 `torch.ops.lora_aclnn.add_lora` 调用完成解码投影，`build_combined_lora_idx` 在当前 NPU 流上完成排序和路由索引计算。支持分段调用、Fake Tensor、ACL Graph 及 TorchAir GE。已有这六个算子的用户升级时只需重装扩展。
+[可选 PyTorch 扩展](torch_extension/README.md) 提供 C++ 组合入口。`torch.ops.lora_aclnn.add_lora` 支持融合、BGMV 和 [SGMV 投影](torch_extension/README.md#按序列投影)，`build_combined_lora_idx` 在当前 NPU 流上完成排序和路由索引计算。支持分阶段调用、Fake Tensor、ACL Graph 及 TorchAir GE。
+
+**升级至 0.3.0 需要重新构建、安装 CANN 算子包，再重装 PyTorch 扩展**。旧版算子包缺少 `aclnnSgmvShrink` 和 `aclnnSgmvExpand`。建议从只加载了 CANN 环境的新终端开始，避免新旧算子包同时生效。
 
 ## 构建和安装
 
@@ -23,11 +25,11 @@ source "$LORA_VENDOR/bin/set_env.bash"
 python3 tools/check_package.py "$LORA_VENDOR"
 ```
 
-每个新终端都需重新加载 CANN 和算子包的环境脚本。请避免在同一进程内加载包含相同算子名的其他包。检查脚本使用 `nm` 核对 6 个头文件、12 个导出符号以及图原型和实现库。要验证实际计算，请运行 [BgmvShrink 单算子示例](examples/README.md)。
+每个新终端都需重新加载 CANN 和算子包的环境脚本。请避免在同一进程内加载包含相同算子名的其他包。检查脚本使用 `nm` 核对 8 个头文件、16 个导出符号以及图原型和实现库。要验证实际计算，请运行 [BgmvShrink 单算子示例](examples/README.md)。
 
 ### 排查 OpBuild 配置失败
 
-`npu_op_code_gen` 在配置时先将 6 个 `*_def.cpp` 编译成 `build/autogen/libascend_all_ops.so`，再由 CANN 的 `op_build` 加载该库并生成接口。形状推导和 Tiling 源码随图原型库和 Tiling 库编译。
+`npu_op_code_gen` 在配置时先将 8 个 `*_def.cpp` 编译成 `build/autogen/libascend_all_ops.so`，再由 CANN 的 `op_build` 加载该库并生成接口。形状推导和 Tiling 源码随图原型库和 Tiling 库编译。
 
 - 出现 `opbuild run failed!` 时，查看 `build/configure.log` 中第一条编译或链接错误。
 - 出现 `opbuild ops result: 1` 时，查看同一日志中的 `opbuild ops info`、`dlopen error` 或生成器报错。脚本会追加 `ldd -r` 的依赖检查结果。需要更详细的日志时运行 `ASCEND_GLOBAL_LOG_LEVEL=1 bash build.sh`。
@@ -48,6 +50,8 @@ bash build.sh --system-gcc
 | --- | --- | --- |
 | [aclnnBgmvShrink](ops/bgmv_shrink) | `x, weight, indices, yRef, scale` | 按槽位收缩，写入 FP32 秩向量 |
 | [aclnnBgmvExpand](ops/bgmv_expand) | `x, weight, indices, yRef, sliceOffset, sliceSize` | 展开并累加到目标列 |
+| [aclnnSgmvShrink](ops/sgmv_shrink) | `x, weight, indices, seqLen, yRef, scale` | 按序列选取 A 权重，收缩并写入 FP32 结果 |
+| [aclnnSgmvExpand](ops/sgmv_expand) | `x, weight, indices, seqLen, yRef, sliceOffset, sliceSize` | 按序列选取 B 权重，展开并累加到目标列 |
 | [aclnnLoraShrinkFused](ops/lora_shrink_fused) | `x, wa0, wa1, wa2, wa3, indices, numSlices, scale, z1` | 多切片融合收缩 |
 | [aclnnLoraExpandFused](ops/lora_expand_fused) | `z1, wb0, wb1, wb2, wb3, indices, yRef, addInputs` | 多切片融合展开、覆盖或累加 |
 | [aclnnAddLoraSwigluQuant](ops/add_lora_swiglu_quant) | `gateUp, deltaOptional, swigluLimit, act, y, scale` | 融合增量、激活和 INT8 量化 |
@@ -55,8 +59,9 @@ bash build.sh --system-gcc
 
 ### 张量约定
 
-- 激活和权重使用 FP16 或 BF16，投影中间值使用 FP32。`T` 为行数，`L` 为槽位数，`R` 为秩。投影索引为长度 `T` 的 INT64 向量。负索引或超出槽位范围的索引表示停用。
+- 激活和权重使用 FP16 或 BF16，投影中间值使用 FP32。`T` 为行数，`L` 为槽位数，`R` 为秩。BGMV 和融合投影使用长度为 `T` 的 INT64 索引。负索引或超出槽位范围的索引表示停用。
 - **BGMV** 权重形状为 `[L,N,K]` 或 `[L,1,N,K]`。收缩要求 `1 ≤ R ≤ 64` 且 `R < K`。展开支持秩 1、2、4、8、16、32、64，目标切片宽度至少为 `R`。停用行保留原值。
+- **SGMV** 使用相同的矩阵形状和秩限制。`indices` 和 `seqLen` 是等长的一维 INT64 张量，每个序列提供一个槽位和该段的 token 数。非正长度跳过，停用槽位仍占用对应行数，超过 `T` 的部分截断。两个原生算子都保留停用行和未覆盖尾行。BGMV 与 SGMV 共用[投影计算代码](ops/gmv)，后者在各核上按段推进，无需展开逐 token 索引。
 - **融合投影** 支持 1 到 4 个切片，秩为 8、16、32、64。输入宽度、目标宽度和各切片宽度取 16 的倍数。未使用的权重参数可复用第一个权重。两阶段通过 `z1[S,T,R]` 传递 FP32 结果，`S` 为切片数。展开从第 0 列开始。`addInputs=false` 时覆盖投影区域并清零其中的停用行。
 - **SwiGLU 量化** 输入为 `[T,2W]`，`W` 是 64 的倍数且不超过 4096。可选增量与输入同形同类型。输出为原精度激活 `[T,W]`、INT8 量化值 `[T,W]` 及 FP32 缩放因子 `[T]`。
 - **MoE 组合索引** 所有输入均为一维。`dest` 和 `topkIds` 各支持 INT32 或 INT64，`adapterEnabled` 为 INT32，其他张量为 INT64。调用方将负目标位置排到末尾，按目标位置排序得到 `inv`。有效行输出 `slot * numExperts + localExpert`，无效行输出 `-1`。
@@ -68,7 +73,7 @@ bash build.sh --system-gcc
 在已配置匹配版本的 PyTorch 和 torch-npu 的 910B 主机上，可运行以下命令。组合入口使用 [`get_lora_ge_backend` 接入 TorchAir GE](torch_extension/README.md#入图)。
 
 ```bash
-python -m pip install --no-build-isolation ./torch_extension
+python -m pip install --no-build-isolation --no-deps --force-reinstall ./torch_extension
 python -m pytest -q -rs torch_extension/tests
 ```
 
@@ -81,10 +86,11 @@ python -m pytest -q -rs torch_extension/tests
 ```bash
 python3 -m tools.accuracy --suite smoke --device 0 --fail-fast
 bash tools/run_a2.sh 0
+bash tools/run_a2.sh 0 --sgmv
 bash tools/run_a2.sh 0 --composite
 ```
 
-`run_a2.sh` 默认测试六个单算子。加上 `--composite` 后运行[组合算子测试脚本](tools/run_composites.py)，核对五种 C++ 调用方式的 Eager 精度、ACL Graph 重放精度、`torch.compile` 入图精度，并测量 Eager 和 ACL Graph 性能。已有 0.2.0 扩展时只需更新脚本。可先加 `--quick` 快速检查，结果见 `output/composite-*/summary.json` 和 `benchmark.csv`。
+`run_a2.sh` 默认测试八个单算子。`--sgmv` 专测这两个新增算子，`--composite` 测试五种 C++ 调用方式。两种专项测试都核对 Eager 精度、ACL Graph 重放精度、`torch.compile` 入图精度，并测量 Eager 和 ACL Graph 性能。可先加 `--quick` 快速检查。结果见各次运行目录下的 `summary.json` 和 `benchmark.csv`。
 
 [A2 测试说明](tools/README.md#测试-c-组合入口) 包含入图后端选择、算子筛选、精度阈值、批量和秩设置及计时方法。
 

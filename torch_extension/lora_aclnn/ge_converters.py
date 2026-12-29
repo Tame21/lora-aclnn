@@ -8,6 +8,8 @@ import torch
 _LORA_OPS = (
     "bgmv_shrink",
     "bgmv_expand_",
+    "sgmv_shrink",
+    "sgmv_expand",
     "lora_shrink_fused",
     "lora_expand_fused",
     "combined_lora_idx_finalize",
@@ -38,10 +40,12 @@ def get_lora_ge_backend(**kwargs):
         for node in gm.graph.nodes:
             if node.op != "call_function" or node.target not in targets:
                 continue
-            # Dynamo may retain the overload packet even for the five-argument
-            # preallocated form when the caller omitted the explicit ".out".
+            # Dynamo may retain the overload packet. Both signatures can have
+            # five arguments, but only the preallocated form starts with a list.
             target = node.target
-            if target is shrink and len(node.args) + len(node.kwargs) == 5:
+            if target is shrink and (
+                "outputs" in node.kwargs or (node.args and isinstance(node.args[0], (list, tuple)))
+            ):
                 target = shrink.out
             node.target = targets[target]
             changed = True
@@ -54,7 +58,7 @@ def get_lora_ge_backend(**kwargs):
 
 
 def register_lora_ge_converters() -> bool:
-    """Register the six primitive converters. Use get_lora_ge_backend for composites.
+    """Register the primitive converters. Use get_lora_ge_backend for composites.
 
     Return False when the extension or TorchAir is unavailable. A later call
     can retry after the dependencies are loaded. ACL Graph needs no converters.
@@ -79,7 +83,7 @@ def _register_converters() -> None:
 
     # TorchAir calls mutable converters with schema keyword arguments and
     # resolves the updated tensor by matching the last GE node's input/output
-    # names. The three ref-only Torch ops themselves return None.
+    # names. The ref-only Torch ops themselves return None.
     @register_fx_node_ge_converter(ops.bgmv_shrink.default)
     def bgmv_shrink(x, weight, indices, y, scale):
         ge.custom_op(
@@ -94,6 +98,24 @@ def _register_converters() -> None:
         ge.custom_op(
             "BgmvExpand",
             inputs={"x": x, "weight": weight, "indices": indices, "y": y},
+            attrs={"slice_offset": ge.attr.Int(slice_offset), "slice_size": ge.attr.Int(slice_size)},
+            outputs=["y"],
+        )
+
+    @register_fx_node_ge_converter(ops.sgmv_shrink.default)
+    def sgmv_shrink(x, weight, indices, seq_len, y, scale):
+        ge.custom_op(
+            "SgmvShrink",
+            inputs={"x": x, "weight": weight, "indices": indices, "seq_len": seq_len, "y": y},
+            attrs={"scale": ge.attr.Float(scale)},
+            outputs=["y"],
+        )
+
+    @register_fx_node_ge_converter(ops.sgmv_expand.default)
+    def sgmv_expand(x, weight, indices, seq_len, y, slice_offset, slice_size):
+        ge.custom_op(
+            "SgmvExpand",
+            inputs={"x": x, "weight": weight, "indices": indices, "seq_len": seq_len, "y": y},
             attrs={"slice_offset": ge.attr.Int(slice_offset), "slice_size": ge.attr.Int(slice_size)},
             outputs=["y"],
         )

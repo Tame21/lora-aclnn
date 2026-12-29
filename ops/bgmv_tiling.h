@@ -10,15 +10,15 @@
 namespace optiling::bgmv {
 constexpr uint32_t MAX_RANK = 64;
 
-// Both operators take (x, weight, indices, yRef). The last two weight
-// dimensions are always [rows, x.width], even when yRef contains other slices.
-template <typename T>
+// BGMV uses one index per token. SGMV inserts a length vector before yRef
+// and uses one index per sequence. Only shapes are needed to plan the grid.
+template <bool Segmented = false, typename T>
 ge::graphStatus TileRows(gert::TilingContext *context, T &data, int64_t &weightRows)
 {
     const auto *xShape = context->GetInputShape(0);
     const auto *weightShape = context->GetInputShape(1);
     const auto *indicesShape = context->GetInputShape(2);
-    const auto *yShape = context->GetInputShape(3);
+    const auto *yShape = context->GetInputShape(Segmented ? 4 : 3);
     LORA_CHECK_NOT_NULL(xShape);
     LORA_CHECK_NOT_NULL(weightShape);
     LORA_CHECK_NOT_NULL(indicesShape);
@@ -31,18 +31,31 @@ ge::graphStatus TileRows(gert::TilingContext *context, T &data, int64_t &weightR
     const auto dims = weight.GetDimNum();
     LORA_FAIL_IF(x.GetDimNum() != 2 || y.GetDimNum() != 2 || indices.GetDimNum() != 1 ||
                     (dims != 3 && dims != 4) || (dims == 4 && weight.GetDim(1) != 1),
-                "Expected x[T,K], weight[L,(1,)N,K], indices[T], y[T,H]");
+                "Expected x[T,K], weight[L,(1,)N,K], 1D indices and y[T,H]");
 
     const int64_t batch = x.GetDim(0);
     const int64_t adapters = weight.GetDim(0);
     const int64_t inputWidth = x.GetDim(1);
     const int64_t outputWidth = y.GetDim(1);
     weightRows = weight.GetDim(dims - 2);
-    LORA_FAIL_IF(batch < 0 || batch > UINT32_MAX || batch != indices.GetDim(0) || batch != y.GetDim(0) ||
+    LORA_FAIL_IF(batch < 0 || batch > UINT32_MAX || batch != y.GetDim(0) ||
                     adapters <= 0 || adapters > UINT32_MAX || inputWidth <= 0 || inputWidth > INT32_MAX ||
                     inputWidth != weight.GetDim(dims - 1) || outputWidth <= 0 || outputWidth > INT32_MAX ||
                     weightRows <= 0 || weightRows > outputWidth,
-                "Incompatible BGMV batch, weight or output size");
+                "Incompatible LoRA batch, weight or output size");
+
+    if constexpr (Segmented) {
+        const auto *lengthsShape = context->GetInputShape(3);
+        LORA_CHECK_NOT_NULL(lengthsShape);
+        const auto &lengths = lengthsShape->GetStorageShape();
+        const int64_t sequences = indices.GetDim(0);
+        LORA_FAIL_IF(sequences < 0 || sequences > UINT32_MAX ||
+                        lengths.GetDimNum() != 1 || lengths.GetDim(0) != sequences,
+                    "SGMV expects indices[S] and seq_len[S] with one entry per sequence");
+        data.numSequences = static_cast<uint32_t>(sequences);
+    } else {
+        LORA_FAIL_IF(batch != indices.GetDim(0), "BGMV expects one index per token");
+    }
 
     auto *platformInfo = context->GetPlatformInfo();
     LORA_CHECK_NOT_NULL(platformInfo);
