@@ -81,20 +81,23 @@ foreach(lib IN ITEMS cust_opapi cust_op_proto cust_optiling)
 endforeach()
 npu_op_package_add(${vendor_name} LIBRARY cust_opapi cust_op_proto cust_optiling)
 
-# Stage self-contained op_kernel directories for both binary and source
-# packages. The GMV kernels share arithmetic without cross-op includes in OPP.
+# KERNEL_FILE selects the translation unit. Headers staged for the offline
+# compiler must also be packaged beside that file for TorchAir GE recompilation.
 set(kernel_src "${CMAKE_CURRENT_BINARY_DIR}/kernel_src")
+set(ge_source_dir "op_impl/ai_core/tbe/${vendor_name}_impl/dynamic")
 npu_op_kernel_options(ascendc_kernels ALL OPTIONS --cce-auto-sync=on -Wno-deprecated-declarations)
 foreach(op type IN ZIP_LISTS op_names op_types)
     set(dir "${op}/op_kernel")
-    foreach(src IN ITEMS "${op}.cpp" "${op}_tiling.h")
-        configure_file("${ops_dir}/${dir}/${src}" "${kernel_src}/${dir}/${src}" COPYONLY)
-    endforeach()
+    configure_file("${ops_dir}/${dir}/${op}.cpp" "${kernel_src}/${dir}/${op}.cpp" COPYONLY)
+    set(kernel_headers "${ops_dir}/${dir}/${op}_tiling.h")
     if(op MATCHES "^[bs]gmv_(shrink|expand)$")
-        foreach(header IN ITEMS gmv_routing.h "gmv_${CMAKE_MATCH_1}.h")
-            configure_file("${ops_dir}/gmv/${header}" "${kernel_src}/${dir}/${header}" COPYONLY)
-        endforeach()
+        list(APPEND kernel_headers "${ops_dir}/gmv/gmv_routing.h" "${ops_dir}/gmv/gmv_${CMAKE_MATCH_1}.h")
     endif()
+    foreach(header IN LISTS kernel_headers)
+        get_filename_component(filename "${header}" NAME)
+        configure_file("${header}" "${kernel_src}/${dir}/${filename}" COPYONLY)
+    endforeach()
+    npu_op_package_add(${vendor_name} FILES ${kernel_headers} PACKAGE_PATH "${ge_source_dir}/${dir}")
     npu_op_kernel_sources(ascendc_kernels OP_TYPE ${type}
         KERNEL_DIR "${dir}" KERNEL_FILE "${op}.cpp")
 endforeach()

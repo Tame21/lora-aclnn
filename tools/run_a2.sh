@@ -14,6 +14,7 @@ if [[ ! -f "$vendor/bin/set_env.bash" ]]; then
     exit 2
 fi
 source "$vendor/bin/set_env.bash"
+export LORA_VENDOR="$vendor"
 python3 tools/check_package.py "$vendor"
 
 if [[ ${2:-} == --sgmv || ${2:-} == --composite ]]; then

@@ -22,10 +22,23 @@ mkdir -p "$PWD/install"
 bash build/custom_opp_*.run --install-path="$PWD/install"
 export LORA_VENDOR="$PWD/install/vendors/lora_aclnn"
 source "$LORA_VENDOR/bin/set_env.bash"
-python3 tools/check_package.py "$LORA_VENDOR"
+python3 tools/check_package.py "$LORA_VENDOR" --ge
 ```
 
 每个新终端都需重新加载 CANN 和算子包的环境脚本。请避免在同一进程内加载包含相同算子名的其他包。检查脚本使用 `nm` 核对 8 个头文件、16 个导出符号以及图原型和实现库。要验证实际计算，请运行 [BgmvShrink 单算子示例](examples/README.md)。
+
+### GE 报错找不到 `*_tiling.h` 或 `gmv_*.h`
+
+TorchAir GE 会在已安装的 `op_impl/ai_core/tbe/lora_aclnn_impl/dynamic/` 下重新编译算子。即使二进制执行和 ACL Graph 回放正常，旧版安装包也可能缺少源码旁的私有头文件。`--ge` 会检查这 8 个算子入口的依赖。运行包含 GE 的组合测试时，`tools/run_a2.sh` 会自动触发这项检查。
+
+若当前仓库与已安装的算子包来自同一版本，可用以下命令补齐缺失的私有头文件，并单独复测 GE。脚本先核对全部入口源码和已有头文件，遇到冲突会退出，保留已有文件。源码不同或安装目录不可写时，请按上文将新包安装到独立的可写目录。
+
+```bash
+python3 tools/check_package.py "$LORA_VENDOR" --repair-ge-headers "$PWD/ops"
+python3 tools/check_package.py "$LORA_VENDOR" --ge
+python3 -m tools.accuracy --device 0 --mode ge --suite smoke --dtype both --fail-fast \
+    --op add_lora add_lora_shrink add_lora_shrink.out add_lora_expand build_combined_lora_idx
+```
 
 ### 排查 OpBuild 配置失败
 

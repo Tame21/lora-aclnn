@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tools.check_package import check_ge_headers
 from tools.lora_cases import COMPOSITE_OPS, SGMV_OPS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,6 +89,10 @@ def main():
         for name, args in plan.items():
             print(f"[{name}] python3 {' '.join(args)}")
         return 0
+
+    vendor = os.environ.get("LORA_VENDOR")
+    if "ge" in plan and vendor:
+        check_ge_headers(Path(vendor))
 
     opts.output_dir.mkdir(parents=True, exist_ok=True)
     kind = "sgmv" if set(opts.op).issubset(SGMV_OPS) else "composite"
