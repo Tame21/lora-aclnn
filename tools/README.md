@@ -1,6 +1,8 @@
 # 在 Ascend 910B（A2）上测精度与性能
 
-脚本调用已安装的 `torch.ops.lora_aclnn` 模块。默认测试八个 ACLNN 单算子，使用 `--op` 可单独测试 C++ 组合入口。使用单张 NPU，无需模型权重或 vLLM。需要 Python 3.10 及以上版本、匹配 CANN 的 PyTorch、torch-npu 及本仓库的 [原生扩展](../torch_extension/README.md)。
+对比迁移前后的性能，请使用[直启、ACLNN 和 ADN Python 调用对比脚本](compare_launch.md)。默认测直启与 ACLNN 两端，指定 `--adn-load` 可加入服务的 `adn_lora_ops.py`。脚本分别测量 Eager 和 ACL Graph 回放，报告 Host 下发、目标核、额外计算、拷贝、流上间隔及同步完成时间。支持分环境采集和离线合并。
+
+下文的精度与性能脚本调用已安装的 `torch.ops.lora_aclnn` 模块。默认测试八个 ACLNN 单算子，使用 `--op` 可单独测试 C++ 组合入口。使用单张 NPU，无需模型权重或 vLLM。需要 Python 3.10 及以上版本、匹配 CANN 的 PyTorch、torch-npu 及本仓库的 [原生扩展](../torch_extension/README.md)。
 
 ## 第一次运行
 
